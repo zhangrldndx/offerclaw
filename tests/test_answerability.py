@@ -464,8 +464,10 @@ def test_only_declared_modules_consume_the_judge():
     allowed = {"rag_answerability.py", "rag_shadow_answerability.py", "rag_gate.py",
                "rag_answerability_student_data.py", "train_answerability_student.py",
                "eval_answer_quality_v2.py"}
+    # output / _gpt_exports 是 gitignore 的本地导出目录（见 .gitignore），里面的 py 副本
+    # 不是仓库模块，不能算"消费者"（2026-10-11：本机导出包曾让这条测试误报）。
     skip_dirs = {".venv", "node_modules", ".git", "tests", "scripts", "docs",
-                 "__pycache__", ".claude"}
+                 "__pycache__", ".claude", "output", "_gpt_exports"}
     consumers = []
     for path in root.rglob("*.py"):
         if skip_dirs & set(path.relative_to(root).parts):
