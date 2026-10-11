@@ -242,7 +242,7 @@ def _failover_worthy(exc: Exception) -> bool:
 
 
 def chat_completion(url: str, headers: dict, payload: dict, *,
-                    timeout: float, max_retries: int = 4, stream: bool = False):
+                    timeout: float, max_retries: int | None = None, stream: bool = False):
     """[A1 统一 LLM 网关] 主配置调用 + 额度类失败自动切兜底模型。
 
     主调用语义见 :func:`_chat_completion_once`（重试/退避/限流分类原样保留）。
@@ -276,7 +276,7 @@ def chat_completion(url: str, headers: dict, payload: dict, *,
 
 
 def _chat_completion_once(url: str, headers: dict, payload: dict, *,
-                          timeout: float, max_retries: int = 4, stream: bool = False,
+                          timeout: float, max_retries: int | None = None, stream: bool = False,
                           has_fallback: bool = False):
     """chat-completion 单配置弹性调用（原 A1 网关本体），替换全部裸 requests.post。
 
@@ -294,7 +294,16 @@ def _chat_completion_once(url: str, headers: dict, payload: dict, *,
     import sys as _sys
     # ``max_retries=0`` conventionally means one attempt and no retry.  The
     # old ``range(0)`` skipped the HTTP request and ended with ``raise None``.
-    attempts = max(1, int(os.environ.get("LLM_MAX_RETRIES", str(max_retries))))
+    # 2026-10-11：调用方显式传入的 max_retries 优先；环境变量 LLM_MAX_RETRIES 只在
+    # 调用方没传时作为默认值（此前环境变量会反向覆盖显式参数，结构化调用的 1 次
+    # 尝试会被改写成 4 次）。注意这个值的语义是"尝试次数"。
+    if max_retries is None:
+        try:
+            attempts = max(1, int(os.environ.get("LLM_MAX_RETRIES", "4") or 4))
+        except (TypeError, ValueError):
+            attempts = 4
+    else:
+        attempts = max(1, int(max_retries))
     _THROTTLE_MARKERS = ("throttl", "rate limit", "ratelimit", "requests per",
                          "qpm", "quota", "allocated", "exceeded", "too many",
                          "limit_requests", "flow control", "流控", "限流")

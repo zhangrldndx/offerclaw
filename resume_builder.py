@@ -104,7 +104,9 @@ def build_messages(jd_summary: str, profile: str,
     analysis_view = {
         "schema_version": jd_analysis.get("schema_version", ""),
         "requirements": [
-            {key: item.get(key) for key in ("text", "kind", "modality", "priority")}
+            {key: item.get(key) for key in (
+                "text", "kind", "role", "content_tags", "modality", "priority"
+            )}
             for item in (jd_analysis.get("requirements") or []) if isinstance(item, dict)
         ],
         "keywords": keyword_names,

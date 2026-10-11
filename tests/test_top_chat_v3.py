@@ -125,7 +125,7 @@ def test_invalid_or_conflicting_machine_status_fails_closed(monkeypatch):
             AssertionError("prototype fallback must not run")
         ),
     )
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert plan.routes == []
     assert plan.planner_engine == "structured_llm_unavailable"
     assert "invalid_application_status_code" in plan.fallback_reason
@@ -219,7 +219,7 @@ def test_reported_or_negated_write_is_not_accepted_as_a_command(monkeypatch):
                 commitment=value
             ),
         )
-        assert plan.decision == "clarify"
+        assert plan.decision == "error"
         assert plan.routes == []
 
 

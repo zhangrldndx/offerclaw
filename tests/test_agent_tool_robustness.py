@@ -38,11 +38,9 @@ def test_truncation_marker(monkeypatch):
     assert "max_iterations_reached" in out
 
 
-def test_react_max_steps_marker():
-    """react_agent: 跑满 max_steps 未收敛 → errors 含 max_steps_reached（区分模型主动结束）。
-    用 deterministic 直接验证逻辑不可行（那是单步），这里校验标记字符串已落代码。"""
+def test_react_loop_behaviour_is_covered_elsewhere():
+    """react_agent 的轮数截断 / 畸形 tool_call / 参数校验 / 重复动作等行为，
+    由 tests/test_appendix_b_fixes.py 用假模型逐条执行验证（2026-10-11 起不再
+    用 inspect.getsource 检查字符串是否存在）。"""
     import react_agent
-    import inspect
-    src = inspect.getsource(react_agent._llm_step)
-    assert "max_steps_reached" in src and "completed" in src   # A4 截断标记逻辑就位
-    assert "malformed_tool_call" in src                         # fn_name 畸形防御就位
+    assert callable(react_agent._llm_step) and react_agent.STOP_MAX_STEPS == "max_steps"

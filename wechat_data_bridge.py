@@ -49,7 +49,6 @@ _PAYLOAD_FIELDS: dict[str, set[str]] = {
     "plan.get": {"date"},
     "suggestions.list": {"status"},
     "suggestions.show": {"suggestion_id"},
-    "query.execute": {"question"},
     "query.answer": {
         "question", "conversation_id", "message_id", "operation_id", "top_k",
     },
@@ -122,8 +121,20 @@ def _resolve_source(source_id: str) -> Path:
 
 
 class _ReadOnlySemanticMemory:
-    def get(self, _key: str) -> dict:
-        return {}
+    """微信侧的只读记忆视图：读真实的语义 / 运行时记忆，写入一律丢弃。
+
+    2026-10-11 之前 ``get`` 永远返回 ``{}``，于是今日建议在微信里永远认为"上次建议已推进"，
+    执行追踪的升级提醒从不出现，和 Web 端对同一环境的感知不一致。
+    """
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            from memory_layers import SemanticMemory
+
+            value = SemanticMemory().get(key, default)
+        except Exception:
+            return default
+        return value if value is not None else default
 
     def set(self, _key: str, _value: Any) -> None:
         return None
@@ -141,32 +152,6 @@ def _recent_daily() -> dict:
             timespec="seconds"
         ) if path.is_file() else "",
         "content": recent[:12000],
-    }
-
-
-def _execute_query(question: str) -> dict:
-    from rag_multi_source import execute_plan
-    from rag_query_plan import rule_plan_query
-
-    plan = rule_plan_query(question)
-
-    def no_vector_retrieve(*_args, **_kwargs):
-        return {"in_kb": False, "chunks": [], "docs": [], "metas": []}
-
-    execution = execute_plan(plan, question, 5, retrieve=no_vector_retrieve)
-    return {
-        "status": "ok",
-        "plan": plan.to_dict(),
-        "execution": {
-            "deterministic_answer": execution.deterministic_answer,
-            "evidence": [item.to_dict() for item in execution.evidence],
-            "source_status": execution.source_status,
-            "sources": execution.sources,
-            "coverage": execution.coverage,
-            "freshness": execution.freshness,
-            "missing_personal_routes": execution.missing_personal_routes,
-            "resolved_entities": execution.resolved_entities,
-        },
     }
 
 
@@ -261,11 +246,7 @@ def _dispatch(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
         from business_read_service import suggestion_snapshot
 
         return suggestion_snapshot(str(payload.get("suggestion_id") or ""))
-    if operation == "query.execute":
-        question = str(payload.get("question") or "").strip()
-        if not question:
-            raise ValueError("question 不能为空")
-        return _execute_query(question)
+    # 2026-10-11：删除了 query.execute（调用旧规则规划器的残留入口，没有调用方）。
     if operation == "query.answer":
         return _answer_query(payload)
     if operation == "query.health":

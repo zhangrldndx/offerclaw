@@ -59,6 +59,8 @@ class ExecutionResult:
     in_kb: bool = False
     failed_routes: list[str] = field(default_factory=list)
     missing_personal_routes: list[str] = field(default_factory=list)
+    # 规划器声明、但执行器只按硬编码组合解释的依赖（2026-10-11 起显式记录，不再静默忽略）
+    unsupported_dependencies: list[str] = field(default_factory=list)
     resolved_entities: dict[str, Any] = field(default_factory=dict)
     retrieval_traces: dict[str, dict] = field(default_factory=dict)
     retrieval_profile: str = ""
@@ -97,8 +99,22 @@ def _status(result: ExecutionResult, route: str, status: str, count: int,
         result.failed_routes.append(route)
 
 
-def _profile_plan_evidence(operations: set[str]) -> list[EvidenceItem]:
+def _file_date(path: str, fallback: str) -> str:
+    """证据的新鲜度用文件修改日期，而不是"今天"（2026-10-11 之前恒为今天，字段没有意义）。"""
+    try:
+        return dt.date.fromtimestamp(os.path.getmtime(path)).isoformat()
+    except OSError:
+        return fallback
+
+
+def _profile_plan_evidence(operations: set[str]) -> tuple[list[EvidenceItem], list[str]]:
+    """读画像 / 计划 / 缺口 / 日志四类结构化证据。
+
+    返回 ``(items, errors)``：读取失败记进 errors，而不是吞掉后让上游标成"没有记录"
+    （2026-10-11 之前模型会被告知"未找到个人记录"，用户以为自己没写过）。
+    """
     items: list[EvidenceItem] = []
+    errors: list[str] = []
     now = dt.date.today().isoformat()
 
     if "get_plan" in operations:
@@ -113,11 +129,12 @@ def _profile_plan_evidence(operations: set[str]) -> list[EvidenceItem]:
                     f"交付：{week.get('deliverable', '—')}\n"
                     f"今日任务：{'；'.join(data.get('today_tasks') or []) or '未记录'}"
                 )
-                items.append(EvidenceItem("plan", data.get("plan_file", "plans"), now,
+                plan_path = os.path.join(BASE_DIR, str(data.get("plan_file") or ""))
+                items.append(EvidenceItem("plan", data.get("plan_file", "plans"), _file_date(plan_path, now),
                                           "live_structured", "deterministic", text[:2200],
                                           "profile_plan"))
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"get_plan:{type(exc).__name__}")
 
     if "get_gaps" in operations:
         try:
@@ -126,8 +143,8 @@ def _profile_plan_evidence(operations: set[str]) -> list[EvidenceItem]:
             if text:
                 items.append(EvidenceItem("application_gap", "投递管理·活动JD目标", now, "live_structured",
                                           "deterministic", text, "profile_plan"))
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"get_gaps:{type(exc).__name__}")
 
     if "get_recent_log" in operations:
         try:
@@ -136,10 +153,12 @@ def _profile_plan_evidence(operations: set[str]) -> list[EvidenceItem]:
             with open(path, encoding="utf-8") as f:
                 text = extract_recent_blocks(f.read(), days=7)
             if text:
-                items.append(EvidenceItem("log", "daily_log.md", now, "live_structured",
+                items.append(EvidenceItem("log", "daily_log.md", _file_date(path, now), "live_structured",
                                           "deterministic", text[:2200], "profile_plan"))
-        except Exception:
-            pass
+        except FileNotFoundError:
+            pass   # 还没写过日志：这确实是"没有记录"
+        except Exception as exc:
+            errors.append(f"get_recent_log:{type(exc).__name__}")
 
     if "get_profile" in operations:
         try:
@@ -147,12 +166,14 @@ def _profile_plan_evidence(operations: set[str]) -> list[EvidenceItem]:
             with open(path, encoding="utf-8") as f:
                 text = f.read()
             if text:
-                items.append(EvidenceItem("profile", "user_profile.md", now,
+                items.append(EvidenceItem("profile", "user_profile.md", _file_date(path, now),
                                           "live_structured", "deterministic", text[:1800],
                                           "profile_plan"))
-        except Exception:
+        except FileNotFoundError:
             pass
-    return items
+        except Exception as exc:
+            errors.append(f"get_profile:{type(exc).__name__}")
+    return items, errors
 
 
 def _match_snapshot_text(target: dict, match: dict) -> str:
@@ -459,6 +480,9 @@ def _dedupe_and_redact(items: list[EvidenceItem], max_items: int = 12,
     return out
 
 
+_SUPPORTED_DEPENDENCIES = {"application_state"}
+
+
 def execute_plan(plan: QueryPlan, question: str, top_k: int,
                  retrieve: Callable[..., dict],
                  retrieve_papers: Callable[[str, int], dict | None] | None = None) -> ExecutionResult:
@@ -467,6 +491,12 @@ def execute_plan(plan: QueryPlan, question: str, top_k: int,
     by_source: dict[str, list] = {}
     for route in plan.routes:
         by_source.setdefault(route.source, []).append(route)
+        # 执行器目前只实现了"依赖 application_state（投递实体过滤）"这一种依赖；
+        # 其他依赖记录下来并写进合成 prompt，让模型和日志都看得到，而不是静默丢掉。
+        for dependency in route.depends_on or []:
+            if dependency not in _SUPPORTED_DEPENDENCIES and dependency != route.source:
+                result.unsupported_dependencies.append(
+                    f"{route.source}.{route.operation} -> {dependency}")
 
     if "product_help" in by_source:
         started = time.perf_counter()
@@ -567,9 +597,13 @@ def execute_plan(plan: QueryPlan, question: str, top_k: int,
     if "profile_plan" in by_source:
         started = time.perf_counter()
         ops = {r.operation for r in by_source["profile_plan"]}
-        items = _profile_plan_evidence(ops)
+        items, read_errors = _profile_plan_evidence(ops)
         result.evidence.extend(items)
-        _status(result, "profile_plan", "ok" if items else "no_evidence", len(items), started)
+        if read_errors and not items:
+            _status(result, "profile_plan", "error", 0, started, error=";".join(read_errors))
+        else:
+            _status(result, "profile_plan", "ok" if items else "no_evidence", len(items), started,
+                    error=";".join(read_errors))
 
     if "reflection_memory" in by_source:
         started = time.perf_counter()
@@ -1093,4 +1127,7 @@ def evidence_fallback(execution: ExecutionResult) -> str:
         parts.append("### 未完成的数据源\n- " + "\n- ".join(execution.failed_routes))
     if execution.missing_personal_routes:
         parts.append("### 未找到个人记录\n- " + "\n- ".join(execution.missing_personal_routes))
+    if execution.unsupported_dependencies:
+        parts.append("### 规划声明但未按依赖顺序执行的数据源（各自独立读取）\n- "
+                     + "\n- ".join(execution.unsupported_dependencies))
     return "\n\n".join(parts) or "没有找到可用的个人记录或知识库证据。"

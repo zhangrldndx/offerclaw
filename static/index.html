@@ -3344,6 +3344,8 @@ async function ask(){
         }
         const sourceText = (obj.sources||[]).length ? ` · 来源：${obj.sources.join('、')}` : '';
         if (obj.mode === 'clarification') header = '❓ 需要确认主要对象\n\n';
+        else if (obj.mode === 'planning_error') header = '⚠️ 内部检索路径规划失败\n\n';
+        else if (obj.mode === 'query_timeout') header = '⚠️ 本次查询超时，回答未完成\n\n';
         else if (obj.mode === 'retrieval_error') header = '⚠️ 内部只读查询失败\n\n';
         else if (obj.service_mode === 'guide') header = '✓ Guide · OfferClaw 功能使用说明（只读）\n\n';
         else if (obj.service_mode === 'diagnose') header = '✓ Diagnose · 本地只读诊断\n\n';
@@ -3417,7 +3419,7 @@ async function ask(){
             obj.context_resolution && obj.context_resolution.status && obj.context_resolution.status!=='none' ? `上下文：${obj.context_resolution.status} · ${obj.context_resolution.reason||''}` : '',
             candidates.length ? `语义候选：\n${candidates.join('\n')}` : '',
             obj.decision ? `决策：${obj.decision}${obj.clarification ? ' · '+obj.clarification : ''}` : '',
-            obj.planner_engine ? `规划器：${obj.planner_engine} · ${obj.planner_version||'?'} · schema ${obj.schema_version||'?'}${obj.route_model?` · model ${obj.route_model}`:''}${obj.repair_used?' · 已格式修复':''}` : '',
+            obj.planner_engine ? `规划器：${obj.planner_engine} · ${obj.planner_version||'?'} · schema ${obj.schema_version||'?'}${obj.route_model?` · model ${obj.route_model}`:''}${obj.repair_used?' · 已尝试规划修复':''}` : '',
             obj.fallback_reason ? `降级原因：${obj.fallback_reason}` : '',
             obj.route_reason ? `原因：${obj.route_reason}` : '',
             entityText ? `已解析实体：${entityText}` : '',
@@ -3438,7 +3440,7 @@ async function ask(){
     if (!body) render();
   } catch (e) {
     finishAskProgress(false);
-    ansBody.textContent = '查询失败：' + e.message;
+    ansBody.textContent = (header + body ? header + body + '\n\n' : '') + '⚠️ ' + e.message;
   }
 }
 document.getElementById('askInput').addEventListener('keydown', e => {

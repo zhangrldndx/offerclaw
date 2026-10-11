@@ -95,10 +95,20 @@ class TraceWriter:
 # 读取与列表
 # =====================================================
 
+_TRACE_ID_RE = __import__("re").compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
 def read_trace(trace_id: str) -> dict:
-    """读回单条 trace 的全部事件。"""
+    """读回单条 trace 的全部事件。
+
+    trace_id 只允许字母、数字、下划线和连字符：它会被拼进文件路径，白名单之外的值
+    （含 ``..``、斜杠、反斜杠、百分号编码）一律按"不存在"处理，不再有目录穿越的可能。
+    响应里也不再回传服务器绝对路径。
+    """
+    if not _TRACE_ID_RE.match(str(trace_id or "")):
+        raise FileNotFoundError(f"trace not found: {trace_id!r}")
     path = os.path.join(TRACE_DIR, f"{trace_id}.jsonl")
-    if not os.path.exists(path):
+    if not os.path.isfile(path):
         raise FileNotFoundError(f"trace not found: {trace_id}")
     events: list[dict] = []
     with open(path, "r", encoding="utf-8") as f:
@@ -112,7 +122,7 @@ def read_trace(trace_id: str) -> dict:
                 continue
     return {
         "trace_id": trace_id,
-        "path": path,
+        "file": f"{trace_id}.jsonl",
         "n_events": len(events),
         "events": events,
     }

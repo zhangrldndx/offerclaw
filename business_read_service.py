@@ -23,8 +23,30 @@ def stable_json_hash(value: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+_FILE_HASH_CACHE: dict[str, tuple[int, int, bytes]] = {}
+_FILE_HASH_LOCK = __import__("threading").Lock()
+
+
+def _file_digest(path: Path) -> bytes:
+    """按 (mtime_ns, size) 缓存单文件哈希：没改过的文件不再重读重算（2026-10-11）。"""
+    stat = path.stat()
+    key = path.as_posix()
+    with _FILE_HASH_LOCK:
+        cached = _FILE_HASH_CACHE.get(key)
+        if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+            return cached[2]
+    digest = hashlib.sha256(path.read_bytes()).digest()
+    with _FILE_HASH_LOCK:
+        _FILE_HASH_CACHE[key] = (stat.st_mtime_ns, stat.st_size, digest)
+    return digest
+
+
 def authoritative_data_version() -> str:
-    """Hash authoritative business inputs without including derived indexes or chat state."""
+    """Hash authoritative business inputs without including derived indexes or chat state.
+
+    目录仍然每次遍历（文件增删要能反映出来），但单文件内容哈希按修改时间和大小缓存，
+    每次问答不再对知识库、计划目录下约两百个文件全量 SHA-256。
+    """
     digest = hashlib.sha256()
     candidates = [BASE_DIR / name for name in _VERSION_FILES]
     for root_name in _VERSION_ROOTS:
@@ -38,7 +60,7 @@ def authoritative_data_version() -> str:
     for path in sorted((path for path in candidates if path.is_file()), key=lambda p: p.as_posix()):
         digest.update(path.relative_to(BASE_DIR).as_posix().encode("utf-8"))
         digest.update(b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+        digest.update(_file_digest(path))
     return digest.hexdigest()
 
 

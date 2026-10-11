@@ -52,6 +52,9 @@ INFERRED_HALF_LIFE_DAYS = _setting("OFFERCLAW_INFERRED_HALF_LIFE_DAYS", 90, int)
 INFERRED_ARCHIVE_DAYS = _setting("OFFERCLAW_INFERRED_ARCHIVE_DAYS", 180, int)
 SOP_HALF_LIFE_DAYS = _setting("OFFERCLAW_SOP_HALF_LIFE_DAYS", 90, int)
 SOP_ARCHIVE_DAYS = _setting("OFFERCLAW_SOP_ARCHIVE_DAYS", 180, int)
+# 模型辅助蒸馏的成本上限（2026-10-11）
+MODEL_DISTILL_MIN_INTERVAL_MINUTES = _setting("OFFERCLAW_MODEL_DISTILL_MIN_INTERVAL_MINUTES", 30, int)
+MODEL_DISTILL_DAILY_LIMIT = _setting("OFFERCLAW_MODEL_DISTILL_DAILY_LIMIT", 12, int)
 
 
 def _iso_now() -> str:
@@ -223,18 +226,33 @@ class EpisodicMemory:
         _legacy_migration(self.store, Path(self.path))
 
     def _export(self) -> None:
+        """全量导出兼容用的 episodic.jsonl（事实源是 SQLite）。"""
         from io_utils import file_lock
         with file_lock(self.path):
             rows = self.store.list_events(include_archived=True)
             text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
             _atomic_write_text(self.path, text)
 
+    def _export_append(self, row: dict[str, Any]) -> None:
+        """增量导出：文件已存在就只追加一行，不再每次全量重写（2026-10-11）。
+
+        文件不存在时退回全量导出。删除事件不会从这份兼容导出里消失，
+        需要干净副本时调用 ``_export()``。
+        """
+        from io_utils import file_lock
+        if not os.path.exists(self.path):
+            self._export()
+            return
+        with file_lock(self.path):
+            with open(self.path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
     def append(self, event: dict[str, Any], *, export: bool = True,
                index: bool = True) -> dict[str, Any]:
         with _EXPORT_LOCK:
             result = self.store.append_event(_event_envelope(dict(event), self.store))
             if export:
-                self._export()
+                self._export_append(result)
         if index:
             try:
                 from memory_search import schedule_index_event
@@ -341,7 +359,8 @@ class SemanticMemory:
         # copy before replacing it so recovery/auditing remains possible.
         if os.path.exists(self.path):
             _safe_load_json(self.path, {})
-        self.store.upsert_semantic(key, value)
+        # 显式写入可以把用户删除过的 key 重新激活；自动蒸馏不行。
+        self.store.upsert_semantic(key, value, revive_deleted=True)
         with _EXPORT_LOCK:
             self._export()
 
@@ -401,7 +420,8 @@ class ProceduralMemory:
             _atomic_write_json(self.path, data)
 
     def add(self, name: str, *, body: str, trigger: str | dict[str, Any] = "",
-            lifecycle: str = "candidate", target_context_id: str = "global") -> dict:
+            lifecycle: str | None = None, target_context_id: str = "global") -> dict:
+        """``lifecycle=None``：新 SOP 以 candidate 创建，已有 SOP 保留原生命周期。"""
         result = self.store.upsert_sop(name, body, _parse_trigger(trigger),
                                        target_context_id=target_context_id, lifecycle=lifecycle)
         with _EXPORT_LOCK: self._export()
@@ -436,15 +456,61 @@ def record_business_event(kind: str, payload: dict[str, Any], *, actor: str = "u
     })
     should_distill = kind in {"profile_edited", "application_changed", "application_review_recorded",
                               "daily_log_recorded"}
-    should_distill = should_distill or (kind == "conversation_message" and actor == "user")
     if should_distill:
         try:
             distill_to_semantic(episodic, SemanticMemory(str(episodic.store.base_dir)))
         except Exception:
             pass
-        if actor == "user":
-            schedule_model_assisted_distillation(episodic)
+    elif kind == "conversation_message" and actor == "user":
+        # 聊天消息很频繁：放到后台单线程、合并排队，不再在请求路径里全量蒸馏
+        _schedule_deterministic_distillation(episodic)
+    if should_distill and actor == "user":
+        schedule_model_assisted_distillation(episodic)
+    elif kind == "conversation_message" and actor == "user":
+        schedule_model_assisted_distillation(episodic)
+    if kind == "application_changed":
+        try:
+            _record_sop_outcome_from_application(episodic, result)
+        except Exception:
+            pass
     return result
+
+
+# 投递状态里能当作 SOP 真实结果的转移：进入面试 / 拿到 offer 记成功，被拒记失败。
+_SOP_SUCCESS_STATUS = {"interviewing", "offered"}
+_SOP_FAILURE_STATUS = {"rejected"}
+
+
+def _record_sop_outcome_from_application(episodic: "EpisodicMemory", event: dict[str, Any]) -> dict | None:
+    """把投递结果接回 ``apply_direction:*`` SOP（2026-10-11 之前没有任何生产路径记录 SOP 结果）。
+
+    方向来自投递绑定的匹配快照；状态进入面试或 offer 记 success，被拒记 failure，
+    其他状态不记。业务日期取事件的 business_date。
+    """
+    status_code = str(event.get("status_code") or "")
+    if status_code in _SOP_SUCCESS_STATUS:
+        outcome = "success"
+    elif status_code in _SOP_FAILURE_STATUS:
+        outcome = "failure"
+    else:
+        return None
+    previous = event.get("previous") or {}
+    if isinstance(previous, dict) and str(previous.get("status") or "") == str(event.get("status") or ""):
+        return None   # 状态没变（只改了备注之类），不重复计数
+    jd_id, jd_version_id = str(event.get("jd_id") or ""), str(event.get("jd_version_id") or "")
+    if not jd_id or not jd_version_id:
+        return None
+    from application_jd_store import load_match_snapshot
+    snapshot = load_match_snapshot(jd_id, jd_version_id) or {}
+    direction = str(snapshot.get("direction") or "").strip()
+    if not direction:
+        return None
+    proc = ProceduralMemory(str(episodic.store.base_dir))
+    name = f"apply_direction:{direction}"
+    if not proc.store.get_sop(name):
+        return None
+    business_date = str(event.get("business_date") or event.get("occurred_at", "")[:10])
+    return record_sop_outcome(proc, name, event["event_id"], outcome, business_date)
 
 
 def _trusted(event: dict[str, Any]) -> bool:
@@ -452,12 +518,32 @@ def _trusted(event: dict[str, Any]) -> bool:
             event.get("traffic_origin", "organic") == "organic")
 
 
+_TOPIC_STOPWORDS = {
+    "今天", "明天", "昨天", "之前", "之后", "最近", "什么", "怎么", "怎样", "这个", "那个",
+    "可以", "是否", "用户", "岗位", "我们", "你们", "他们", "自己", "一下", "一个", "一些",
+    "这些", "那些", "经常", "关注", "希望", "觉得", "知道", "需要", "应该", "已经", "还是",
+    "但是", "因为", "所以", "如果", "然后", "现在", "时候", "问题", "东西", "事情", "方面",
+    "帮我", "请问", "一直", "继续", "开始", "准备", "打算", "想要", "能不能", "可不可以",
+}
+
+
 def _topic_tokens(text: str) -> set[str]:
+    """从用户文本里取"话题词"。
+
+    2026-10-11 之前中文按"连续 2 到 12 个汉字"整段切，会得到"我最近经常关注"这类垃圾话题。
+    现在用 jieba 分词（项目已依赖），只保留 2 字以上的中文词和 3 字以上的英文词，并过滤停用词；
+    jieba 不可用时退回 2 字切分。
+    """
     normalized = unicodedata.normalize("NFKC", text or "").casefold()
     latin = re.findall(r"[a-z][a-z0-9+#.]{2,}", normalized)
-    chinese = re.findall(r"[\u4e00-\u9fff]{2,12}", normalized)
-    stop = {"今天", "之前", "什么", "怎么", "这个", "那个", "可以", "是否", "用户", "岗位"}
-    return {token for token in latin + chinese if token not in stop}
+    try:
+        import jieba
+        chinese = [token.strip() for token in jieba.cut(normalized)
+                   if re.fullmatch(r"[\u4e00-\u9fff]{2,12}", token.strip() or "")]
+    except Exception:  # pragma: no cover - jieba 在 requirements 里
+        chinese = [segment[i:i + 2] for segment in re.findall(r"[\u4e00-\u9fff]{2,}", normalized)
+                   for i in range(0, len(segment) - 1)]
+    return {token for token in latin + chinese if token not in _TOPIC_STOPWORDS}
 
 
 def _markdown_section(content: str, heading_number: int) -> str:
@@ -579,11 +665,34 @@ def _distill_execution_capacity(events: list[dict[str, Any]], sem: SemanticMemor
     )
 
 
+# 偏好语句：一次扫描同时识别否定前缀和动词，避免"不希望去外包"被正向规则
+# 二次命中成"希望去外包"（2026-10-11 修复）。动词本身带极性，否定前缀翻转。
+_PREFERENCE_RE = re.compile(
+    r"(?:我)?(?:明确|更|也|还是)?\s*"
+    r"(?P<neg>不再|不太|不会|不想|不|没有|别)?\s*"
+    r"(?P<verb>喜欢|希望|考虑|偏好|倾向于|长期关注|关注|排除|拒绝)\s*"
+    r"(?P<topic>[^。！？\n，,；;]{2,80})"
+)
+_NEGATIVE_VERBS = {"排除", "拒绝"}
+# 以"（能/可以/请）你 / 帮我 / 替我 …"开头的"话题"其实是对助手的请求（"希望你帮我改简历"、
+# "希望能帮我看看 JD"），不是求职偏好；"希望能去北京"这种不带受事对象的仍算偏好。
+_REQUEST_TOPIC_RE = re.compile(
+    r"^(?:能不能|能否|可不可以|能|可以|可|请|麻烦|帮忙)?\s*(?:你|您|帮我|帮忙|帮|替我|为我|给我|让我|告诉我)")
+
+
+def _explicit_statements_in(text: str) -> list[tuple[str, str, str]]:
+    """返回 (polarity, topic, statement)。请求句和空话题会被丢弃。"""
+    found: list[tuple[str, str, str]] = []
+    for match in _PREFERENCE_RE.finditer(text or ""):
+        topic = match.group("topic").strip(" ，,：:；;、")
+        if not topic or _REQUEST_TOPIC_RE.match(topic):
+            continue
+        negative = (match.group("verb") in _NEGATIVE_VERBS) != bool(match.group("neg"))
+        found.append(("negative" if negative else "positive", topic, match.group(0).strip()))
+    return found
+
+
 def _distill_explicit_statements(events: list[dict[str, Any]], sem: SemanticMemory) -> None:
-    patterns = (
-        ("negative", re.compile(r"(?:我)?(?:明确)?(?:不喜欢|不希望|不考虑|排除|拒绝)\s*([^。！？\n]{2,80})")),
-        ("positive", re.compile(r"(?:我)?(?:更)?(?:偏好|希望|倾向于|长期关注)\s*([^。！？\n]{2,80})")),
-    )
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for event in events:
         if event.get("actor") != "user":
@@ -597,17 +706,13 @@ def _distill_explicit_statements(events: list[dict[str, Any]], sem: SemanticMemo
             text = str((snapshot or {}).get("content") or "")
         else:
             continue
-        for polarity, pattern in patterns:
-            for match in pattern.finditer(text):
-                topic = match.group(1).strip(" ，,：:；;")
-                if not topic:
-                    continue
-                target = str(event.get("target_context_id") or sem.store.active_goal_id())
-                key = f"explicit_preference:{_norm_task_key(topic, target)}"
-                grouped.setdefault((key, target), []).append(
-                    {"event": event, "polarity": polarity, "topic": topic,
-                     "statement": match.group(0).strip()}
-                )
+        for polarity, topic, statement in _explicit_statements_in(text):
+            target = str(event.get("target_context_id") or sem.store.active_goal_id())
+            key = f"explicit_preference:{_norm_task_key(topic, target)}"
+            grouped.setdefault((key, target), []).append(
+                {"event": event, "polarity": polarity, "topic": topic,
+                 "statement": statement}
+            )
     for (key, target), records in grouped.items():
         records.sort(key=lambda item: int(item["event"].get("seq") or 0))
         latest = records[-1]
@@ -724,6 +829,15 @@ def distill_to_semantic(epi: EpisodicMemory, sem: SemanticMemory) -> dict:
             "status_dist": status_dist, "frequent_topics": interests, "long_term_interests": list(followed)}
 
 
+def _redact_before_egress(text: str) -> str:
+    """个人原文离开本机（远程模型 / 远程 embedding）前先去掉联系方式、账号和密钥形态。"""
+    try:
+        from rag_multi_source import redact_private_text
+        return redact_private_text(text)
+    except Exception:
+        return text
+
+
 def _free_text_value(event: dict[str, Any], store: MemoryStore) -> str:
     kind = str(event.get("kind") or "")
     if kind == "conversation_message" and event.get("role") == "user":
@@ -790,6 +904,8 @@ def distill_free_text_with_model(epi: EpisodicMemory, sem: SemanticMemory, *,
         text = _free_text_value(event, sem.store)
         if not text:
             continue
+        # 出境前脱敏：发给远程模型的原文和后面核验引文用的都是脱敏后的文本
+        text = _redact_before_egress(text)
         source_rows.append({
             "event": event, "text": text,
             "date": str(event.get("business_date") or event.get("occurred_at", "")[:10]),
@@ -811,6 +927,26 @@ def distill_free_text_with_model(epi: EpisodicMemory, sem: SemanticMemory, *,
                 return {"status": "retry_later", "last_seq": max_seq, "accepted": 0}
         except ValueError:
             pass
+    # 成本上限（2026-10-11）：两次模型蒸馏至少间隔 MIN_INTERVAL 分钟，每天最多 DAILY_LIMIT 次；
+    # 之前每条用户消息都可能触发一次最多约 12 万字的模型调用，没有任何冷却。
+    now_local = dt.datetime.now(dt.timezone.utc).astimezone()
+    if not force:
+        last_run = str(state.get("last_run_at") or "")
+        try:
+            if last_run and (now_local - dt.datetime.fromisoformat(last_run)) < dt.timedelta(
+                    minutes=MODEL_DISTILL_MIN_INTERVAL_MINUTES):
+                return {"status": "cooldown", "last_seq": int(state.get("last_seq") or 0), "accepted": 0}
+        except ValueError:
+            pass
+        if (str(state.get("runs_date") or "") == now_local.date().isoformat()
+                and int(state.get("runs_today") or 0) >= MODEL_DISTILL_DAILY_LIMIT):
+            return {"status": "daily_limit", "last_seq": int(state.get("last_seq") or 0), "accepted": 0}
+    run_counter = {
+        "last_run_at": now_local.isoformat(),
+        "runs_date": now_local.date().isoformat(),
+        "runs_today": (int(state.get("runs_today") or 0) + 1
+                       if str(state.get("runs_date") or "") == now_local.date().isoformat() else 1),
+    }
 
     compact = [{"event_id": row["event"]["event_id"], "date": row["date"],
                 "operation_id": row["operation"], "text": row["text"][:1200]}
@@ -837,6 +973,7 @@ def distill_free_text_with_model(epi: EpisodicMemory, sem: SemanticMemory, *,
         sem.store.set_runtime("model_distill_status", {
             "status": "failed", "last_seq": int(state.get("last_seq") or 0),
             "error_type": type(exc).__name__, "retry_after": retry_after, "updated_at": now_iso(),
+            **run_counter,
         })
         return {"status": "failed", "accepted": 0, "error_type": type(exc).__name__,
                 "retry_after": retry_after}
@@ -897,11 +1034,41 @@ def distill_free_text_with_model(epi: EpisodicMemory, sem: SemanticMemory, *,
                          "evidence_count": len(evidence_ids), "evidence_days": len(support_days)})
     sem.store.set_runtime("model_distill_status", {
         "status": "ok", "last_seq": max_seq, "accepted": len(accepted),
-        "rejected": len(rejected), "updated_at": now_iso(),
+        "rejected": len(rejected), "updated_at": now_iso(), **run_counter,
     })
     if accepted:
         sem._export()
     return {"status": "ok", "last_seq": max_seq, "accepted": accepted, "rejected": rejected}
+
+
+_DETERMINISTIC_DISTILL_PENDING = threading.Event()
+
+
+def _schedule_deterministic_distillation(epi: EpisodicMemory) -> None:
+    """确定性蒸馏（不调模型）异步化：同一时刻最多排队一次，连续的聊天消息合并处理。
+
+    pytest 下或 OFFERCLAW_MEMORY_ASYNC_DISTILL=0 时保持同步，便于测试断言。
+    """
+    base_dir = str(epi.store.base_dir)
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get(
+            "OFFERCLAW_MEMORY_ASYNC_DISTILL", "1") != "1":
+        try:
+            distill_to_semantic(epi, SemanticMemory(base_dir))
+        except Exception:
+            pass
+        return
+    if _DETERMINISTIC_DISTILL_PENDING.is_set():
+        return
+    _DETERMINISTIC_DISTILL_PENDING.set()
+
+    def _run() -> None:
+        _DETERMINISTIC_DISTILL_PENDING.clear()
+        try:
+            distill_to_semantic(EpisodicMemory(base_dir), SemanticMemory(base_dir))
+        except Exception:
+            pass
+
+    _MODEL_DISTILL_POOL.submit(_run)
 
 
 def schedule_model_assisted_distillation(epi: EpisodicMemory) -> None:
@@ -916,8 +1083,11 @@ ADJUSTMENTS_KEY = "daily_adjustments"
 
 
 def record_reflection(epi: EpisodicMemory, reflection: dict) -> dict:
+    # actor=system：复盘的完成项 / 阻碍主要来自模型 JSON，不是用户原话。写成 user 会让
+    # 自由文本蒸馏把模型总结当用户引文（2026-10-11 修复）。复盘规则蒸馏按 kind 取事件，
+    # 不受 actor 影响。
     event = {
-        "kind": "reflection", "actor": "user", "source": "reflection_service",
+        "kind": "reflection", "actor": "system", "source": "reflection_service",
         "reflection_id": reflection.get("reflection_id", ""),
         "reflection_kind": reflection.get("kind", "daily"), "date": reflection.get("date", ""),
         "date_from": reflection.get("date_from", reflection.get("date", "")),
@@ -1028,11 +1198,14 @@ def get_active_adjustments(sem: SemanticMemory,
 
 
 def record_career_flow_run(epi: EpisodicMemory, *, jd_title: str, status: str,
-                           direction: str, status_code: str = "unknown") -> dict:
+                           direction: str, status_code: str = "unknown",
+                           operation_id: str | None = None) -> dict:
+    """``operation_id`` 让同一次运行（或同一 JD 同一天的重跑）只记一条事件（2026-10-11）。"""
     code = match_status_code(status_code if status_code != "unknown" else status).value
     return epi.append({"kind": "career_flow_run", "jd_title": jd_title or "",
                        "status": status or "", "status_code": code, "direction": direction or "",
-                       "actor": "system", "source": "career_flow"})
+                       "actor": "system", "source": "career_flow",
+                       **({"operation_id": operation_id} if operation_id else {})})
 
 
 def distill_procedural_sops(epi: EpisodicMemory, proc: ProceduralMemory,
@@ -1050,9 +1223,10 @@ def distill_procedural_sops(epi: EpisodicMemory, proc: ProceduralMemory,
     candidates = []
     for direction, support in by_direction.items():
         if support["fit"] >= min_support:
+            # 不传 lifecycle：已被人工激活/删除的 SOP 不会被重新打回 candidate。
             proc.add(f"apply_direction:{direction}",
                      body=f"评估“{direction}”岗位时复用已验证的项目证据，并在执行后记录实际结果。",
-                     trigger={"direction": direction}, lifecycle="candidate")
+                     trigger={"direction": direction})
             candidates.append(direction)
     return {"distilled": True, "directions": candidates, "candidates": candidates, "support": by_direction}
 

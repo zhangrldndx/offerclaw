@@ -15,14 +15,21 @@ import re
 import threading
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from structured_llm import StructuredCallMeta, TextCaller, call_structured
 
 
-JD_ANALYSIS_SCHEMA_VERSION = "jd-analysis-v3"
-JD_ANALYZER_VERSION = "evidence-extractor-v3"
-JD_DETERMINISTIC_MODEL = "deterministic-segmenter-v1"
+JD_ANALYSIS_SCHEMA_VERSION = "jd-analysis-v4"
+JD_ANALYZER_VERSION = "evidence-extractor-v5"
+JD_DETERMINISTIC_MODEL = "deterministic-segmenter-v3"
+
+StatementRole = Literal["requirement", "responsibility", "background", "unknown"]
+SourceSection = Literal["requirements", "preferred", "responsibilities", "background", "unknown"]
+ContentTag = Literal[
+    "skill", "experience", "education", "major", "graduation", "age",
+    "language", "certificate", "location", "other",
+]
 
 _CACHE_LOCKS_GUARD = threading.Lock()
 _CACHE_LOCKS: dict[str, threading.Lock] = {}
@@ -30,7 +37,7 @@ _CACHE_LOCKS: dict[str, threading.Lock] = {}
 
 class EvidenceSpan(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=1200)
+    text: str = Field(min_length=1)
     start: int = -1
     end: int = -1
 
@@ -38,12 +45,28 @@ class EvidenceSpan(BaseModel):
 class JDRequirement(BaseModel):
     model_config = ConfigDict(extra="forbid")
     requirement_id: str = Field(min_length=1, max_length=80)
-    text: str = Field(min_length=1, max_length=1200)
+    text: str = Field(min_length=1)
     kind: Literal["hard", "skill", "experience", "responsibility", "nice_to_have"]
+    # kind is a compatibility projection. Consumers use the orthogonal fields.
+    role: StatementRole = "unknown"
+    source_section: SourceSection = "unknown"
+    content_tags: list[ContentTag] = Field(default_factory=list, max_length=10)
     modality: Literal["required", "preferred", "alternative", "context", "unknown"]
     priority: float = Field(ge=0.0, le=1.0)
     alternatives: list[str] = Field(default_factory=list, max_length=20)
     evidence_spans: list[EvidenceSpan] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="before")
+    @classmethod
+    def adapt_legacy_labels(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        if "role" not in data:
+            data["role"] = requirement_role(data)
+        if "content_tags" not in data:
+            data["content_tags"] = requirement_content_tags(data)
+        return data
 
 
 class JDKeyword(BaseModel):
@@ -53,6 +76,7 @@ class JDKeyword(BaseModel):
     category: str = Field(default="other", max_length=80)
     importance: float = Field(ge=0.0, le=1.0)
     requirement_ids: list[str] = Field(default_factory=list, max_length=20)
+    source_roles: list[StatementRole] = Field(default_factory=list, max_length=4)
     evidence_spans: list[EvidenceSpan] = Field(default_factory=list, max_length=8)
 
 
@@ -79,6 +103,8 @@ class _DraftRequirement(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=1200)
     kind: Literal["hard", "skill", "experience", "responsibility", "nice_to_have"]
+    role: StatementRole = "unknown"
+    content_tags: list[ContentTag] = Field(default_factory=list, max_length=10)
     modality: Literal["required", "preferred", "alternative", "context", "unknown"]
     priority: float = Field(ge=0.0, le=1.0)
     alternatives: list[str] = Field(default_factory=list, max_length=20)
@@ -182,6 +208,10 @@ def _first(patterns: tuple[str, ...], text: str) -> str:
     return ""
 
 
+_FALLBACK_CITIES = ("北京", "上海", "深圳", "广州", "杭州", "成都", "南京", "武汉", "西安", "苏州",
+                    "重庆", "天津", "长沙", "合肥", "厦门", "青岛", "郑州", "济南", "大连", "宁波")
+
+
 def _field_fallback(jd_text: str) -> tuple[str, str, str, str]:
     title = _first((
         r"^(?:岗位名称|职位名称|招聘岗位|岗位|职位)\s*[：:]\s*(.+)$",
@@ -200,29 +230,83 @@ def _field_fallback(jd_text: str) -> tuple[str, str, str, str]:
     if not title:
         for line in jd_text.splitlines():
             value = line.strip(" #\t")
-            if value and 3 < len(value) <= 100:
+            if (value and 3 < len(value) <= 100
+                    and not _SECTION_HEADING.match(value)
+                    and not _METADATA_LINE.match(value)
+                    and not _BACKGROUND_START.match(value)
+                    and not _CLAUSE_START.match(value)
+                    and not _DUTY_START.match(value)
+                    and re.search(r"工程师|开发|实习|架构师|经理|engineer|developer|intern|architect|manager", value, re.I)):
                 title = value
                 break
     if not location:
-        for city in ("北京", "上海", "深圳", "广州", "杭州", "成都", "南京", "武汉", "西安", "苏州"):
-            if city in jd_text[:500]:
+        # ATS 页面常见排版：标签独占一行、值在下一行（"工作地点\n北京"）
+        match = re.search(
+            r"^(?:工作地点|工作城市|办公地点|办公地址|职位地点|Location|城市|地点)\s*[：:]?\s*\n\s*([^\n，,；;|｜]{1,30})\s*$",
+            jd_text, re.I | re.M)
+        if match and not _SECTION_HEADING.match(match.group(1).strip()):
+            location = match.group(1).strip()
+    if not location:
+        # 飞书 / 招聘页的元数据行："上海｜实习｜数字技术 - 软件研发"：按分隔符切开找城市
+        for line in jd_text.splitlines()[:6]:
+            if not re.search(r"[|｜]", line):
+                continue
+            for segment in re.split(r"\s*[|｜]\s*", line):
+                segment = segment.strip()
+                if 0 < len(segment) <= 6 and any(segment.startswith(city) for city in _FALLBACK_CITIES):
+                    location = segment
+                    break
+            if location:
+                break
+    if not location:
+        for city in _FALLBACK_CITIES:
+            if re.search(rf"(?:办公|工作|驻地|base)\s*(?:在|于|[:：])?\s*{city}|{city}\s*(?:办公|工作)", jd_text, re.I):
                 location = city
                 break
     if not job_type:
         for value in ("实习", "全职", "校招", "社招", "兼职"):
-            if value in jd_text[:500]:
+            if value in title:
                 job_type = value
                 break
     return title, company, location, job_type
 
 
-_SECTION_HEADING = re.compile(
-    r"^(?:#+\s*)?(岗位职责|工作职责|职位描述|职责描述|职责|Responsibilities|"
-    r"任职要求|岗位要求|职位要求|基本要求|要求|Requirements|加分项|优先条件|Nice to have)\s*[：:]?\s*$",
+_HEADING_NAMES = (
+    "岗位职责|工作职责|职位描述|职责描述|职责|Responsibilities|"
+    "任职要求|岗位要求|职位要求|基本要求|要求|Requirements|"
+    "加分项|优先条件|Nice to have|"
+    "公司介绍|公司简介|团队介绍|团队简介|业务介绍|业务背景|关于我们|"
+    "About us|About the team|"
+    "学历要求|专业要求|经验要求|技术要求|技能要求|语言要求"
+)
+_SECTION_HEADING = re.compile(rf"^(?:#+\s*)?({_HEADING_NAMES})\s*[：:]?\s*$", re.I)
+_INLINE_HEADING = re.compile(rf"({_HEADING_NAMES})\s*[：:]", re.I)
+_FIELD_HEADINGS = {"学历要求", "专业要求", "经验要求", "技术要求", "技能要求", "语言要求"}
+_METADATA_LINE = re.compile(
+    r"^(?:#+\s*)?(?:岗位名称|职位名称|招聘岗位|岗位|职位|公司名称|招聘公司|公司|"
+    r"工作地点|工作城市|办公地点|办公地址|职位地点|Location|"
+    r"岗位性质|工作性质|招聘类型|用工类型)\s*[：:]", re.I,
+)
+_BULLET = re.compile(r"(?:\d+[.)、](?!\d)|[（(]\d+[）)]|[-*]\s+|[•·])\s*")
+_CLAUSE_START = re.compile(
+    r"^(?:(?:且|并且|并|同时|以及)\s*)?(?:"
+    r"候选人|应聘者|求职者|你需要|您需要|应具备|需具备|必须|"
+    r"熟悉|熟练|掌握|精通|了解|理解|能够|具备|具有|有.+(?:经验|经历|能力)|"
+    r"本科|硕士|博士|大专|专科|学历|毕业|负责|参与|承担|优先考虑|"
+    r"proficient\b|familiar\b|experience\b|must\b|required\b)", re.I,
+)
+_BACKGROUND_START = re.compile(
+    r"^(?:团队(?:目前|使用|负责|专注|致力|成立|拥有|规模|共有|有|成员|正在|为|主要|业务)|"
+    r"本团队|公司|本公司|我们|业务(?:主要|覆盖|包括|涉及|是|面向)|"
+    r"产品(?:主要|服务|面向|覆盖|包括|涉及|是)|部门|本部门|"
+    r"our\s+(?:team|company|business)|we\s+(?:use|build|provide|are))", re.I,
+)
+_DUTY_START = re.compile(r"^(?:负责|参与|承担|维护|开发|优化|建设|设计|协助|持续优化|responsible\b)", re.I)
+_PREFERRED_MARKERS = ("优先", "加分", "更佳", "为佳", "nice to have", "preferred")
+_ALTERNATIVE_PATTERN = re.compile(
+    r"或者|或|任一|任意一种|任选其一|其中一种|满足其一|至少一种|至少一门|one of|either|\bor\b",
     re.I,
 )
-_PREFERRED_MARKERS = ("优先", "加分", "更佳", "为佳", "nice to have", "preferred")
-_ALTERNATIVE_MARKERS = ("或", "或者", "任一", "至少一种", "至少一门", "one of", "either")
 _REQUIRED_MARKERS = ("必须", "要求", "应具备", "需具备", "熟练", "精通", "至少", "required")
 _CONTEXT_MARKERS = ("团队使用", "目前使用", "技术栈包括", "项目使用", "了解即可", "不要求")
 _HARD_MARKERS = (
@@ -230,6 +314,201 @@ _HARD_MARKERS = (
     "英语", "语言", "证书", "工作地点",
 )
 _EXPERIENCE_MARKERS = ("经验", "经历", "项目背景", "从业")
+
+
+def _section_for_heading(heading: str) -> str:
+    key = heading.lower()
+    if any(value in key for value in ("介绍", "简介", "背景", "关于", "about")):
+        return "background"
+    if any(value in key for value in ("职责", "描述", "responsib")):
+        return "responsibilities"
+    if any(value in key for value in ("加分", "优先", "nice")):
+        return "preferred"
+    return "requirements"
+
+
+def _content_tags(text: str) -> list[str]:
+    """Label all content subjects; neither role nor strength is a content tag."""
+    patterns = {
+        "experience": r"经验|经历|项目背景|从业|实习|\bexperience\b",
+        "education": r"学历|学位|本科|硕士|博士|专科|学士|bachelor|master|doctorate|degree",
+        "major": r"专业(?:要求|背景|不限|相关)?|\bmajor\b",
+        "graduation": r"毕业|应届|届毕业|\bgraduate\b",
+        "age": r"年龄|周岁|\bage\b",
+        "language": r"英语|日语|德语|法语|普通话|CET|IELTS|TOEFL|English|language",
+        "certificate": r"证书|认证|资格证|certificate|certification",
+        "location": r"工作地点|办公地点|工作城市|驻场|到岗|远程|remote|location",
+    }
+    tags = [name for name, pattern in patterns.items() if re.search(pattern, text, re.I)]
+    capability = re.search(
+        r"熟悉|掌握|熟练|精通|理解|了解|能力|开发|检索|设计|架构|算法|"
+        r"技术栈|编程|维护|优化|构建|评估|定位|工程实践|沟通|协作|合作|分析|"
+        r"\b(?:proficient|familiar|build|develop|design|implement|knowledge|skills?)\b", text, re.I,
+    )
+    # Source identifiers are open-ended, rather than a local technology list.
+    identifiers = re.findall(r"(?<![A-Za-z0-9])(?:[A-Za-z][A-Za-z0-9+#.-]*|\.NET)", text)
+    prose = {
+        "a", "an", "and", "or", "of", "in", "with", "the", "to", "we", "our", "team",
+        "company", "experience", "project", "projects", "years", "year", "required",
+        "preferred", "bachelor", "master", "degree", "graduate", "english", "language",
+    }
+    named_technology = any(value.lower().rstrip(".") not in prose for value in identifiers)
+    if capability or (named_technology and not set(tags) & {"language", "certificate"}):
+        tags.insert(0, "skill")
+    return tags or ["other"]
+
+
+def requirement_role(item: dict[str, Any]) -> str:
+    """Read a v4 role, or conservatively adapt a pre-v4 requirement."""
+    if item.get("role") in {"requirement", "responsibility", "background", "unknown"}:
+        return str(item["role"])
+    if item.get("kind") == "responsibility":
+        return "responsibility"
+    if item.get("modality") == "context" and not re.search(
+        r"不要求|不限|无需|不强制|no\s+requirement", str(item.get("text") or ""), re.I,
+    ):
+        return "background"
+    return "requirement"
+
+
+def requirement_content_tags(item: dict[str, Any]) -> list[str]:
+    if "content_tags" in item:
+        return list(dict.fromkeys(item.get("content_tags") or []))
+    tags = _content_tags(str(item.get("text") or ""))
+    if tags == ["other"] and item.get("kind") in {"skill", "experience"}:
+        return [str(item["kind"])]
+    return tags
+
+
+def is_candidate_statement(item: dict[str, Any]) -> bool:
+    return (requirement_role(item) in {"requirement", "responsibility"}
+            and item.get("modality") != "context")
+
+
+def requirement_matches_kinds(item: dict[str, Any], kinds: set[str]) -> bool:
+    """Translate legacy consumer selectors to the independent content/role axes."""
+    if not is_candidate_statement(item):
+        return False
+    tags = set(requirement_content_tags(item))
+    return bool(
+        (tags & kinds)
+        or ("responsibility" in kinds and requirement_role(item) == "responsibility")
+        or ("nice_to_have" in kinds and item.get("modality") == "preferred"
+            and tags & {"skill", "experience"})
+        or ("hard" in kinds and tags - {"skill", "experience", "other"})
+    )
+
+
+def _statement_role(text: str, section: str) -> str:
+    if section == "responsibilities":
+        return "responsibility"
+    if section in {"requirements", "preferred"}:
+        return "requirement"
+    if section == "background":
+        return "background"
+    if re.match(r"^(?:候选人|应聘者|求职者|你需要|您需要|"
+                r"(?:我们|公司|团队)(?:希望|要求|期待)(?:你|您|候选人|应聘者))", text):
+        return "requirement"
+    if _BACKGROUND_START.match(text):
+        return "background"
+    if re.match(r"^(?:必须|应|需)(?:要)?(?:具备|掌握|熟悉|拥有|有)", text):
+        return "requirement"
+    if _CLAUSE_START.match(text) and not _DUTY_START.match(text):
+        return "requirement"
+    if _DUTY_START.match(text):
+        return "responsibility"
+    return "unknown"
+
+
+_DELIMITERS = {"(": ")", "（": "）", "[": "]", "【": "】", "{": "}", "“": "”", "‘": "’", '"': '"'}
+
+
+def _top_level_positions(text: str) -> list[bool]:
+    stack: list[str] = []
+    positions: list[bool] = []
+    for char in text:
+        positions.append(not stack)
+        if stack and char == stack[-1]:
+            stack.pop()
+        elif char in _DELIMITERS:
+            stack.append(_DELIMITERS[char])
+    return positions
+
+
+def _split_fragments(text: str, offset: int) -> list[EvidenceSpan]:
+    """Split only top-level boundaries; retain original offsets and punctuation."""
+    spans: list[EvidenceSpan] = []
+    start = 0
+    stack: list[str] = []
+
+    def emit(end: int) -> None:
+        nonlocal start
+        left, right = start, end
+        while left < right and text[left].isspace():
+            left += 1
+        while right > left and text[right - 1].isspace():
+            right -= 1
+        if left < right:
+            spans.append(EvidenceSpan(text=text[left:right], start=offset + left, end=offset + right))
+        start = end
+
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if not stack and (i == 0 or text[i - 1].isspace()):
+            bullet = _BULLET.match(text, i)
+            if bullet:
+                emit(i)
+                start = i = bullet.end()
+                continue
+        if stack and char == stack[-1]:
+            stack.pop()
+        elif char in _DELIMITERS:
+            stack.append(_DELIMITERS[char])
+        elif not stack:
+            terminal = char in "。！？；;!?"
+            if char == ".":
+                # A decimal, version, URL, .NET or abbreviation is not a stop.
+                terminal = (i > start and (i + 1 == len(text) or text[i + 1].isspace())
+                            and text[i - 1] != "."
+                            and not re.search(r"(?:e\.g|i\.e|Mr|Ms|Dr)\.$", text[start:i + 1], re.I))
+            if terminal:
+                emit(i + 1)
+            elif char in "，," and _CLAUSE_START.match(text[i + 1:].lstrip()):
+                emit(i)
+                start = i + 1
+        i += 1
+    emit(len(text))
+    return spans
+
+
+def _statements(jd_text: str) -> list[tuple[EvidenceSpan, str]]:
+    statements: list[tuple[EvidenceSpan, str]] = []
+    section = "unknown"
+    offset = 0
+    for raw in jd_text.splitlines(keepends=True):
+        line = raw.rstrip("\r\n")
+        stripped = line.strip()
+        heading = _SECTION_HEADING.fullmatch(stripped)
+        if heading:
+            section = _section_for_heading(heading.group(1))
+        elif stripped:
+            last = 0
+            top_level = _top_level_positions(line)
+            for inline in _INLINE_HEADING.finditer(line):
+                if (not top_level[inline.start()]
+                        or inline.start() and line[inline.start() - 1] not in " \t#。；;！？!?"):
+                    continue
+                prefix = line[last:inline.start()]
+                if not _METADATA_LINE.match(prefix.strip()) and prefix.strip(" #\t"):
+                    statements.extend((span, section) for span in _split_fragments(prefix, offset + last))
+                section = _section_for_heading(inline.group(1))
+                last = inline.start() if inline.group(1) in _FIELD_HEADINGS else inline.end()
+            remaining = line[last:]
+            if not _METADATA_LINE.match(remaining.strip()) and not re.match(r"^#+\s", remaining.strip()):
+                statements.extend((span, section) for span in _split_fragments(remaining, offset + last))
+        offset += len(raw)
+    return statements
 
 
 def _clean_line(line: str) -> str:
@@ -242,7 +521,7 @@ def _line_modality(line: str, section: str) -> str:
         return "context"
     if section == "preferred" or any(marker in lower for marker in _PREFERRED_MARKERS):
         return "preferred"
-    if any(marker in lower for marker in _ALTERNATIVE_MARKERS):
+    if _ALTERNATIVE_PATTERN.search(lower):
         return "alternative"
     if any(marker in lower for marker in _REQUIRED_MARKERS) or section == "requirements":
         return "required"
@@ -263,9 +542,9 @@ def _line_kind(line: str, section: str, modality: str) -> str:
 
 
 def _alternatives(line: str, modality: str) -> list[str]:
-    if modality != "alternative":
+    if not _ALTERNATIVE_PATTERN.search(line):
         return []
-    values = [part.strip(" ，,；;。") for part in re.split(r"(?:或者|或|/|\bor\b)", line, flags=re.I)]
+    values = [part.strip(" 、，,；;。") for part in re.split(r"(?:或者|或|/|、|\bor\b)", line, flags=re.I)]
     return [value for value in values if value and value != line][:12]
 
 
@@ -273,52 +552,30 @@ def _deterministic_analysis(jd_text: str) -> JDAnalysis:
     title, company, location, job_type = _field_fallback(jd_text)
     requirements: list[JDRequirement] = []
     responsibilities: list[str] = []
-    section = "unknown"
-    for raw_line in jd_text.splitlines():
-        stripped = raw_line.strip()
-        heading = _SECTION_HEADING.match(stripped)
-        inline = re.match(
-            r"^(岗位职责|工作职责|职位描述|职责描述|职责|Responsibilities|任职要求|岗位要求|"
-            r"职位要求|基本要求|要求|Requirements|加分项|优先条件|Nice to have|"
-            r"学历要求|专业要求|经验要求|技术要求|技能要求|语言要求)\s*[：:]\s*(.+)$",
-            stripped, re.I,
-        )
-        if inline:
-            heading_key = inline.group(1).lower()
-            section = ("responsibilities" if any(x in heading_key for x in ("职责", "描述", "responsib"))
-                       else "preferred" if any(x in heading_key for x in ("加分", "优先", "nice"))
-                       else "requirements")
-            # Field-shaped requirement lines need the key in their evidence;
-            # otherwise “专业要求：计算机” degrades into an untyped “计算机”
-            # and cannot be safely used by the corresponding hard gate.
-            raw_line = (stripped if heading_key in {
-                "学历要求", "专业要求", "经验要求", "技术要求", "技能要求", "语言要求",
-            } else inline.group(2))
-            heading = None
-        if heading:
-            key = heading.group(1).lower()
-            section = ("responsibilities" if any(x in key for x in ("职责", "描述", "responsib"))
-                       else "preferred" if any(x in key for x in ("加分", "优先", "nice"))
-                       else "requirements")
-            continue
-        line = _clean_line(raw_line)
-        if len(line) < 4 or section == "unknown":
-            continue
-        span = _find_span(jd_text, line)
-        if span is None:
-            continue
+    for span, section in _statements(jd_text):
+        line = span.text
+        role = _statement_role(line, section)
         modality = _line_modality(line, section)
-        kind = _line_kind(line, section, modality)
+        if role == "background":
+            modality = "context"
+        elif role == "unknown":
+            modality = "unknown"
+        elif role == "requirement" and section in {"unknown", "background"}:
+            modality = _line_modality(line, "requirements")
+        kind = _line_kind(
+            line, "responsibilities" if role == "responsibility" else "requirements", modality,
+        )
         priority = 0.9 if modality == "required" else 0.55 if modality == "alternative" else (
             0.4 if modality == "preferred" else 0.25
         )
         requirement_id = _stable_id("req", line, span.start)
         requirements.append(JDRequirement(
             requirement_id=requirement_id, text=line, kind=kind,
+            role=role, source_section=section, content_tags=_content_tags(line),
             modality=modality, priority=priority,
             alternatives=_alternatives(line, modality), evidence_spans=[span],
         ))
-        if kind == "responsibility":
+        if role == "responsibility":
             responsibilities.append(line)
 
     from context_budget import keywords_from
@@ -390,6 +647,9 @@ def _deterministic_analysis(jd_text: str) -> JDAnalysis:
         keywords.append(JDKeyword(
             canonical_name=normalized, surface_forms=[jd_text[match_start:match_end]],
             category=category, importance=importance, requirement_ids=related,
+            source_roles=list(dict.fromkeys(
+                item.role for item in requirements if item.requirement_id in related
+            )),
             evidence_spans=[EvidenceSpan(
                 text=jd_text[match_start:match_end], start=match_start, end=match_end)],
         ))
@@ -418,6 +678,13 @@ def _analysis_messages(jd_text: str) -> list[dict[str, str]]:
             "不能因为同时出现‘至少/要求’改成 required；可替代的编程或自然语言池属于 skill，"
             "只有单一强制工作语言、明确语言等级或证书才属于 hard。"
             "最终淘汰仍由代码根据原文措辞核验。"
+            "每条记录还须分别标注 role（requirement 任职条件、responsibility 岗位职责、"
+            "background 公司团队业务背景、unknown 用途不明）和 content_tags（内容多选，"
+            "包括 skill、experience、education、major、graduation、age、language、"
+            "certificate、location、other）。优先或职责不能覆盖技能、经验等内容标签。"
+            "明确栏目决定 role；同一栏目内的句子不因‘候选人’或‘必须’等字样跨栏目改类。"
+            "保留背景，但不得从团队使用的技术推导候选人必须掌握。"
+            "每条记录应是独立陈述，完整保留其必须/优先/否定词和选择关系。"
             "只输出满足 JSON schema 的 JSON。"
         )},
         {"role": "user", "content": json.dumps({"jd_text": jd_text[:30000]}, ensure_ascii=False)},
@@ -426,46 +693,48 @@ def _analysis_messages(jd_text: str) -> list[dict[str, str]]:
 
 def _ground_draft(jd_text: str, draft: _JDAnalysisDraft, *, model: str) -> JDAnalysis:
     warnings = list(draft.warnings)
-    requirements: list[JDRequirement] = []
-    index_to_id: dict[int, str] = {}
+    index_to_ids: dict[int, list[str]] = {}
+    source_statements = _deterministic_analysis(jd_text).requirements
+    # A model's omission must not erase a rule-grounded condition or background.
+    requirement_by_id = {item.requirement_id: item for item in source_statements}
+
+    def containing_statements(spans: list[EvidenceSpan]) -> list[JDRequirement]:
+        # Expand a cited substring to complete source statements. Otherwise a
+        # model can cite “项目经验” while silently dropping “者优先”.
+        return [statement for statement in source_statements
+                if any(source.start < span.end and source.end > span.start
+                       for source in statement.evidence_spans for span in spans)]
+
     for index, item in enumerate(draft.requirements):
         spans = [span for value in item.evidence_spans
                  if (span := _find_span(jd_text, value)) is not None]
         if not spans:
             warnings.append(f"dropped_ungrounded_requirement:{index}")
             continue
-        source_text = spans[0].text.strip()
-        if not _requirement_supported(item.text, spans):
+        supported = _requirement_supported(item.text, spans)
+        if not supported:
             # Never preserve a model paraphrase that the cited source cannot
             # support. The exact cited span is still a valid requirement
             # candidate, so normalize the text to that span instead of losing
             # recall. Downstream hard gates independently verify its wording.
             warnings.append(f"normalized_requirement_to_evidence:{index}")
-        grounded_alternatives = [
-            value for value in item.alternatives
-            if any(term_in_text(span.text, value) for span in spans)
-        ]
-        if len(grounded_alternatives) != len(item.alternatives):
+        if any(not any(term_in_text(span.text, value) for span in spans)
+               for value in item.alternatives):
             warnings.append(f"dropped_unsupported_alternative:{index}")
-        if item.modality == "alternative" and not grounded_alternatives:
-            grounded_alternatives = _alternatives(source_text, "alternative")
-        requirement_id = _stable_id("req", source_text, spans[0].start)
-        index_to_id[index] = requirement_id
-        requirements.append(JDRequirement(
-            requirement_id=requirement_id, text=source_text,
-            kind=item.kind, modality=item.modality, priority=item.priority,
-            alternatives=grounded_alternatives, evidence_spans=spans,
-        ))
-    for value in draft.responsibilities:
-        span = _find_span(jd_text, value)
-        if span is None or any(item.text == span.text.strip() for item in requirements):
-            continue
-        requirement_id = _stable_id("req", span.text.strip(), span.start)
-        requirements.append(JDRequirement(
-            requirement_id=requirement_id, text=span.text.strip(),
-            kind="responsibility", modality="unknown", priority=0.25,
-            alternatives=[], evidence_spans=[span],
-        ))
+        grounded = containing_statements(spans)
+        index_to_ids[index] = [statement.requirement_id for statement in grounded]
+        for statement in grounded:
+            # Models may add semantic content when lexical rules cannot name
+            # it. Clear source roles and modifiers retain deterministic authority.
+            if supported and len(grounded) == 1 and statement.role in {"requirement", "responsibility"}:
+                inferred = item.content_tags or (
+                    [item.kind] if item.kind in {"skill", "experience"} else []
+                )
+                tags = [tag for tag in [*statement.content_tags, *inferred] if tag != "other"]
+                requirement_by_id[statement.requirement_id] = statement.model_copy(update={
+                    "content_tags": list(dict.fromkeys(tags)) or ["other"],
+                })
+    requirements = list(requirement_by_id.values())
     valid_ids = {item.requirement_id for item in requirements}
     keywords: list[JDKeyword] = []
     seen: set[str] = set()
@@ -474,7 +743,19 @@ def _ground_draft(jd_text: str, draft: _JDAnalysisDraft, *, model: str) -> JDAna
                  if (span := _find_span(jd_text, value)) is not None]
         forms = [value for value in item.surface_forms
                  if _find_term_span(jd_text, value) is not None]
-        requirement_ids = [index_to_id[i] for i in item.requirement_indexes if i in index_to_id]
+        requirement_ids = [value for i in item.requirement_indexes
+                           for value in index_to_ids.get(i, [])]
+        requirement_ids.extend(
+            statement.requirement_id for statement in requirements
+            if any(term_in_text(statement.text, form) for form in forms)
+        )
+        requirement_ids = list(dict.fromkeys(
+            value for value in requirement_ids if any(
+                statement.requirement_id == value
+                and any(term_in_text(statement.text, form) for form in forms)
+                for statement in requirements
+            )
+        ))
         if not spans:
             spans = [span for value in forms
                      if (span := _find_term_span(jd_text, value)) is not None]
@@ -497,6 +778,9 @@ def _ground_draft(jd_text: str, draft: _JDAnalysisDraft, *, model: str) -> JDAna
             surface_forms=list(dict.fromkeys(forms or [span.text for span in spans])),
             category=item.category, importance=item.importance,
             requirement_ids=[value for value in requirement_ids if value in valid_ids],
+            source_roles=list(dict.fromkeys(
+                value.role for value in requirements if value.requirement_id in requirement_ids
+            )),
             evidence_spans=spans,
         ))
     title0, company0, location0, job_type0 = _field_fallback(jd_text)
@@ -510,9 +794,7 @@ def _ground_draft(jd_text: str, draft: _JDAnalysisDraft, *, model: str) -> JDAna
         warnings.append(f"dropped_ungrounded_field:{name}")
         return fallback
 
-    grounded_responsibilities = [
-        value for value in draft.responsibilities if _find_span(jd_text, value) is not None
-    ]
+    grounded_responsibilities = [item.text for item in requirements if item.role == "responsibility"]
     return JDAnalysis(
         input_hash=_input_hash(jd_text), source="llm", model=model,
         title=grounded_field("title", draft.title, title0),
@@ -620,7 +902,8 @@ def analyze_jd(jd_text: str, *, mode: str | None = None,
                model: str | None = None, cache_dir: str | Path | None = None,
                caller: TextCaller | None = None) -> JDAnalysis:
     """Analyze one JD once and return a source-grounded, versioned contract."""
-    text = (jd_text or "").strip()
+    # Offsets always refer to the caller's original input, including whitespace.
+    text = jd_text or ""
     deterministic = _deterministic_analysis(text)
     # Deployments enable shadow explicitly; library consumers stay deterministic.
     selected_mode = (mode or os.environ.get("JD_ANALYZER_MODE", "deterministic")).strip().lower()

@@ -2,6 +2,15 @@
 
 > 本文档描述 OfferClaw 的整体架构、数据流、模块职责。
 > 配合 README + docs/RESUME_PROJECT.md 使用。
+>
+> **2026-10-11 订正说明**：下面的 C4 图和选型表是 v1 阶段画的，几处已与代码不符，以 README 为准：
+> - 生成模型：默认是 `day1_api_starter.py` 里的 OpenAI 兼容代理（`127.0.0.1:8080/v1` + `gpt-5.6-terra`），
+>   `.env` 可切 DeepSeek / GLM / GPT；GLM-4-Flash 是早期选型。
+> - `rag_graph.py` 只登记在 `langgraph.json` 供 LangGraph Studio 演示，不是 API 的编排层；线上问答是
+>   `query_service → rag_gate → semantic_query_planner → rag_multi_source`，LangGraph 图在 `career_flow.py`
+>   （CareerFlow）和 `career_multi_agent.py`（审批图）。
+> - 测试数以 `metrics.json` 的 `pytest` 字段为准（当前 1600+），不是图里的 413。
+> - 向量模型以本地 `.env.local` 为准：代码默认本地 bge-base-zh-v1.5（768 维），`.env.example` 示例是百炼 1024 维。
 
 ## 1. 顶层架构（C4 Context）
 
@@ -10,7 +19,7 @@ graph TB
     User[👤 求职者<br/>示例用户]
     JVS[JVS Claw 平台<br/>对话入口]
     OC[OfferClaw Agent<br/>本仓库]
-    Zhipu[智谱 BigModel<br/>GLM-4-Flash + 本地 bge-base-zh-v1.5 嵌入]
+    Zhipu[OpenAI 兼容模型网关<br/>默认本机代理 gpt-5.6-terra，可切 DeepSeek/GLM/GPT<br/>嵌入以 .env.local 为准]
     Files[(本地知识库<br/>已批准资料与个人记忆)]
     Chroma[(ChromaDB<br/>派生向量索引)]
 
@@ -35,7 +44,7 @@ graph LR
     end
 
     subgraph 编排层
-        GRAPH[rag_graph.py<br/>LangGraph 状态机<br/>retrieve→prompt→llm→tools]
+        GRAPH[career_flow.py / career_multi_agent.py<br/>LangGraph：CareerFlow 条件路由图 + 审批图<br/>（rag_graph.py 仅 Studio 演示）]
     end
 
     subgraph 业务层
@@ -53,7 +62,7 @@ graph LR
 
     subgraph 评估层
         EVAL[eval_rag.py<br/>Recall@K + MRR]
-        TESTS[tests/<br/>413 pytest 用例]
+        TESTS[tests/<br/>pytest 用例数见 metrics.json]
     end
 
     CLI --> TOOLS
@@ -116,7 +125,7 @@ stateDiagram-v2
 
 | 选择 | 理由 |
 |------|------|
-| 智谱 GLM-4-Flash + 本地 bge-base-zh-v1.5 嵌入 | 国产合规、JWT 鉴权清晰、本地 bge-base-zh-v1.5 输出 768 维语义足够 |
+| 早期：智谱 GLM-4-Flash + 本地 bge-base-zh-v1.5 嵌入；现在：OpenAI 兼容网关（默认 gpt-5.6-terra）+ 可切换的 embedding | 早期看重国产合规、JWT 鉴权清晰；后来统一到 OpenAI 兼容协议，便于一键换模型和做故障转移 |
 | ChromaDB（PersistentClient） | 零运维、SQLite 落盘、本地可重放 |
 | LangGraph 状态机 | 显式声明 retrieve→prompt→llm→tools；覆盖常见 JD 的调用链路编排要求 |
 | FastAPI + SSE | 流式输出对齐 ChatGPT 体验；middleware 统一日志 |

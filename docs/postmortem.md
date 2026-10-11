@@ -107,12 +107,14 @@
 | 问题 | 影响 | 计划 |
 |---|---|---|
 | 评估集扩集（已完成，<!--HIST-->8 题<!--/HIST--> → 100 题） | 已解决：指标统计意义已充分 | 已扩到 100 题 + 分桶 |
-| 没有 LLM Reranker | 长尾召回偏低 | V2 加 BGE-reranker |
-| applications.md 是手维护表 | 真实投递跟踪难规模化 | V2 迁 SQLite |
-| 没有 CI / Docker | 无法证明跨环境可复现 | V2 GitHub Actions + Dockerfile |
-| 单用户 | 不能多人共用 | V3 用户隔离 |
-| Memory.json 无 TTL | 长期会膨胀 | V2 加过期 + 摘要压缩 |
-| 没有自动 JD 失效检测 | 可能匹配已下架的岗位 | V2 加 URL 健康检查 |
+| 没有 LLM Reranker（已解决） | 长尾召回偏低 | 已加 `rag_rerank.py`（bge-reranker-base 精排 + 证据门） |
+| applications.md 是手维护表（部分解决） | 真实投递跟踪难规模化 | 仍是 Markdown 表，但写入走 `applications_store` 的文件锁 + operation_id 幂等 + 两阶段提交；记忆层已迁 SQLite |
+| 没有 CI / Docker（CI 已解决） | 无法证明跨环境可复现 | 已有 `.github/workflows/ci.yml`；Docker 仍未提供 |
+| 单用户 | 不能多人共用 | 仍未解决：`tenancy.py` 只是接缝，见 docs/MULTI_USER_ROADMAP.md |
+| Memory 无 TTL（部分解决） | 长期会膨胀 | 记忆已迁 SQLite：推断记忆按半衰期衰减、180 天归档；会话回合 24h 过期并清理；审批线程 30 天清理。情景事件仍无总量上限 |
+| 没有自动 JD 失效检测 | 可能匹配已下架的岗位 | 仍未解决 |
+
+（2026-10-11 订正：此表原为 v1 postmortem 时的状态，上面按当前代码更新。）
 
 ---
 

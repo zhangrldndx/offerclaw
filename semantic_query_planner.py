@@ -29,10 +29,11 @@ from rag_route_registry import (
     route_output_contracts, route_produces_entity,
 )
 from structured_llm import StructuredCallMeta, TextCaller, call_structured
+from model_call_context import remaining_seconds
 
 
 SEMANTIC_QUERY_SCHEMA_VERSION = "semantic-query-plan-v4"
-SEMANTIC_PLANNER_VERSION = "llm-first-v11"
+SEMANTIC_PLANNER_VERSION = "llm-first-v12"
 
 
 class ContextRouteBinding(BaseModel):
@@ -805,7 +806,9 @@ def plan_semantically(question: str, context: list[str] | None = None, *,
                       legacy_text_call: Callable[[str], str | None] | None = None,
                       timeout_seconds: float | None = None,
                       lane: Literal["online", "shadow"] = "online",
-                      reasoning_effort: str | None = None) -> SemanticPlanningOutcome:
+                      reasoning_effort: str | None = None,
+                      post_validator: Callable[[SemanticQueryPlan], list[str]] | None = None,
+                      ) -> SemanticPlanningOutcome:
     """Produce and code-validate one semantic query plan."""
     # Standalone evaluators may import the planner before rag_gate has loaded
     # .env.local. Resolve local configuration before reading route overrides.
@@ -851,35 +854,95 @@ def plan_semantically(question: str, context: list[str] | None = None, *,
     max_tokens = max(300, min(900, int(
         os.environ.get("RAG_ROUTE_MAX_TOKENS", "600") or 600
     )))
-    value, meta = call_structured(
-        SemanticQueryPlan, messages, model=model or None, timeout_seconds=timeout,
-        max_tokens=max_tokens, repair=True, caller=caller, lane=lane,
-        reasoning_effort=effort or None,
-        schema_instructions=_COMPACT_SCHEMA_INSTRUCTIONS,
-        repair_context=messages[-1]["content"],
-    )
-    # Capability IDs are execution hints only for Guide. Some models fill the
-    # optional array on Recall/Explain despite selecting valid routes. Dropping
-    # this irrelevant field is safer than discarding the entire retrieval plan;
-    # it cannot add a route, permission, or data source.
-    if value is not None:
+    def validate(value: SemanticQueryPlan | None,
+                 meta: StructuredCallMeta) -> tuple[SemanticQueryPlan | None, list[str]]:
+        if value is None:
+            return None, list(meta.errors)
+        # These deterministic normalizations cannot invent a route or source.
         value = _normalise_service_scoped_routes(value)
         if value.service_mode != "guide" and value.capability_ids:
             value = value.model_copy(update={"capability_ids": []})
-    errors = (_semantic_validation(value, context_resolution=context_resolution)
-              if value is not None else [])
-    if value is not None and "dependency_cycle" in errors:
-        repaired = _flatten_cyclic_tasks(value)
-        repaired_errors = _semantic_validation(
-            repaired, context_resolution=context_resolution,
+        errors = _semantic_validation(value, context_resolution=context_resolution)
+        if "dependency_cycle" in errors:
+            flattened = _flatten_cyclic_tasks(value)
+            flattened_errors = _semantic_validation(
+                flattened, context_resolution=context_resolution,
+            )
+            if "dependency_cycle" not in flattened_errors:
+                value, errors = flattened, flattened_errors
+                meta.errors.append("dependency_cycle_flattened")
+        if not errors and post_validator is not None:
+            errors = post_validator(value)
+        return (None if errors else value), errors
+
+    def invoke(call_messages: list[dict[str, str]]) -> tuple[SemanticQueryPlan | None, StructuredCallMeta]:
+        # A repair receives a fresh single-call budget, capped only by the
+        # enclosing query's deadline when one exists.
+        return call_structured(
+            SemanticQueryPlan, call_messages, model=model or None,
+            timeout_seconds=remaining_seconds(timeout), max_tokens=max_tokens,
+            repair=False, caller=caller, lane=lane,
+            reasoning_effort=effort or None,
+            schema_instructions=_COMPACT_SCHEMA_INSTRUCTIONS,
         )
-        if "dependency_cycle" not in repaired_errors:
-            value = repaired
-            errors = repaired_errors
-            meta.errors.append("dependency_cycle_flattened")
-    if errors:
+
+    value, meta = invoke(messages)
+    value, errors = validate(value, meta)
+    if (value is None and meta.calls == 1
+            and (bool(meta.raw) or any(
+                error == "invalid_json" or error.startswith("schema_error:")
+                for error in errors
+            ))):
+        first_errors = list(errors)
+        feedback = {
+            "original_request": _sanitize_route_text(question, limit=2000),
+            "original_invalid_output": meta.raw[:12000],
+            "validation_errors": first_errors,
+            "legal_route_contract": {
+                "routes": _route_registry_for_prompt(),
+                "service_operations": {
+                    key: sorted(item["operations"]) for key, item in SERVICE_REGISTRY.items()
+                },
+                "task_dependencies": "depends_on must reference existing earlier tasks; required entities must be available",
+                "context_resolution": {
+                    key: (context_resolution or {})[key]
+                    for key in ("status", "entity_type", "reason")
+                    if key in (context_resolution or {})
+                },
+            },
+        }
+        repair_messages = [*messages, {
+            "role": "system",
+            "content": "上次输出未通过格式或路由契约校验。仅根据原问题和下列错误重写完整计划；只能使用合法路由，不得猜测或添加用户未要求的事实。只输出 JSON。",
+        }, {
+            "role": "user", "content": json.dumps(feedback, ensure_ascii=False),
+        }]
+        repaired, second_meta = invoke(repair_messages)
+        repaired, errors = validate(repaired, second_meta)
+        meta.repair_used = True
+        meta.calls += second_meta.calls
+        meta.errors.extend(f"first_{error}" for error in first_errors)
+        meta.errors.extend(f"repair_{error}" for error in second_meta.errors)
         meta.errors.extend(errors)
-        value = None
+        meta.raw = second_meta.raw
+        meta.model = second_meta.model or meta.model
+        meta.gateway = second_meta.gateway or meta.gateway
+        meta.planner_queue_ms += second_meta.planner_queue_ms
+        meta.planner_provider_ms += second_meta.planner_provider_ms
+        meta.planner_late_response |= second_meta.planner_late_response
+        meta.planner_timeout_stage = (
+            f"repair_{second_meta.planner_timeout_stage}"
+            if second_meta.planner_timeout_stage else meta.planner_timeout_stage
+        )
+        meta.planner_circuit_state = second_meta.planner_circuit_state
+        for field in ("prompt_tokens", "completion_tokens"):
+            first = getattr(meta, field)
+            second = getattr(second_meta, field)
+            setattr(meta, field, (first or 0) + (second or 0) if first is not None or second is not None else None)
+        value = repaired
+    elif errors:
+        meta.errors.extend(errors)
+    meta.planner_wall_ms = (time.perf_counter() - started) * 1000
     outcome = SemanticPlanningOutcome(
         value, meta, errors, cache_hit=False,
         prompt_chars=sum(len(item.get("content", "")) for item in messages),

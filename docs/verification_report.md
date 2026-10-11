@@ -7,7 +7,7 @@
 
 | 检查 | 公开基线 |
 |---|---|
-| Python 测试 | **1,659 passed / 54 skipped / 0 failed** |
+| Python 测试 | **1,764 passed / 45 skipped / 0 failed**（2026-10-11 复核） |
 | FastAPI 路由 | **91** |
 | 产品合同验收 | **36/36** |
 | 隐私门禁 | `python verify_docs.py` 无违规 |

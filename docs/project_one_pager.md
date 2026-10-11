@@ -34,7 +34,7 @@
 - **match_job.py** — 规则 + LLM 双通路岗位匹配（硬否决在规则层，软评估在 LLM 层）
 - **rag_gate.py** — 生产 RAG 显式管线：Dense/BM25/RRF → rerank → answerability → 三票共识门
 - **rag_graph.py** — LangGraph RAG 实验/演示工作流；生产 `/api/query` 不由它统一编排
-- **rag_api.py** — 91 个路由装饰器 / 86 个唯一项目路径（含多源只读问答 / Agent / trace / JD 版本关系）+ JSON 日志 + request_id 中间件
+- **rag_api.py** — 94 个路由装饰器 / 88 个唯一项目路径（含多源只读问答 / Agent / trace / JD 版本关系）+ JSON 日志 + request_id 中间件
 - **mcp_server.py** — MCP Server（Streamable HTTP 传输，手写 JSON-RPC 协议层，工具与 ReAct 共用 REGISTRY）
 - **tools.py** — 6 个 Agent 工具：profile / rules / log / plan / match / summary
 - **eval_rag_bench.py** — Recall@1/3/5 + MRR + 拒答门槛 + 难题分桶（100 题同分布 + 52 题口语化回归）
@@ -46,7 +46,7 @@ Python 3.10+（当前验证 3.12.5）· FastAPI · LangGraph · ChromaDB · Open
 ## 7. 当前指标
 | 指标 | 值 |
 |---|---|
-| 测试用例 | **1,659 tests passed**（54 skipped，需显式外部/E2E、私有评估包或本地运行资产） |
+| 测试用例 | **1,764 tests passed**（45 skipped，需显式外部/E2E、私有评估包或本地运行资产） |
 | RAG 同分布（n=100） | R@1 **89.0%** · R@3 **95.0%** · R@5 **97.0%** · MRR **0.9195**；标题近义偏多，是偏乐观上限 |
 | 口语化回归（n=52） | Recall@1 **75.0%** · R@3 **80.8%** · R@5 **84.6%** · MRR **0.7875**；最初为 held-out，但已参与多轮开发，不再称盲集 |
 | Final v4 strict chunk | 历史冻结盲测：Candidate **73/80** · R@1 **59/80** · R@3 **70/80** · R@5 **72/80** · nDCG@5 **0.8317** |

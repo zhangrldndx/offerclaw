@@ -2,8 +2,9 @@
 """长期执行/复盘记忆的本地读取与派生检索。
 
 事实源仍是 ``daily_log.md``、``summaries/*.md`` 与 append-only episodic；本模块
-只构造可重建视图。明确日期优先确定性过滤，主题查询先词面检索，弱命中时可使用
-独立 Chroma collection，不与通用知识库竞争 Top-K。
+只构造可重建视图。明确日期优先确定性过滤，主题查询词面检索与个人记忆的稠密检索
+（``memory_search``，向量以 BLOB 存在 memory.sqlite3 里，不是 Chroma）做 RRF 融合，
+不与通用知识库竞争 Top-K。
 """
 
 from __future__ import annotations
@@ -332,25 +333,45 @@ def history_overview_document(inventory: dict[str, Any] | None = None) -> dict[s
 
 
 def _dense_rank(query: str, docs: list[dict], limit: int) -> list[dict]:
-    """Read the background-maintained personal index without mutating it."""
+    """Read the background-maintained personal index without mutating it.
+
+    2026-10-11：稠密结果不再绕过词面侧的过滤。``docs`` 是已经做过"孤立复盘剔除 /
+    画像证据子集"过滤的候选集：复盘类事件只有当其 reflection_id 在候选集里才保留，
+    且 ``source_status`` 取候选集里的值，而不是写死 valid。
+    """
+    allowed_reflections = {
+        str(doc.get("id")): str(doc.get("source_status") or "valid")
+        for doc in docs if str(doc.get("source_type", "")).startswith("reflection")
+    }
     try:
         from logging_utils import current_request_id
         from memory_search import search_personal_memory
+        request_id = current_request_id() or ""
         result = search_personal_memory(
             query, purpose="recall", limit=max(20, limit),
-            exclude_operation_id=current_request_id() or "",
+            # 聊天事件的 operation_id 形如 "<request_id>:user"，按前缀匹配才排得掉当前问题
+            exclude_operation_id=request_id,
             exclude_latest_exact_user_query=True,
         )
+        ranked = []
+        for item in result["items"]:
+            source_status = "valid"
+            if str(item.get("source_type") or "") == "reflection":
+                entity_id = str(item.get("entity_id") or "")
+                if entity_id not in allowed_reflections:
+                    continue
+                source_status = allowed_reflections[entity_id]
+            ranked.append({"item": item, "source_status": source_status})
         return [{
             "id": item["id"], "source_type": item["source_type"],
             "date_from": item.get("date", ""), "date_to": item.get("date", ""),
             "title": item.get("title", "个人记忆"), "path": item.get("source", "memory.sqlite3"),
-            "text": item.get("text", ""), "source_status": "valid",
+            "text": item.get("text", ""), "source_status": status,
             "matched_by": item.get("matched_by", "dense"), "score": item.get("score", 0),
             "content_hash": _hash(item.get("text", "")),
             "metadata": {"event_id": item["event_id"], "entity_id": item.get("entity_id"),
                          "target_context_id": item.get("target_context_id")},
-        } for item in result.get("items", [])]
+        } for item, status in ((row["item"], row["source_status"]) for row in ranked)]
     except Exception:
         return []
 

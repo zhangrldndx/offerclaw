@@ -361,10 +361,14 @@ def _learn_from_flow(final: dict) -> OperationStatus:
         if not report.get("direction"):
             return {"ok": True, "skipped": True, "node": "memory"}
         epi = EpisodicMemory()
+        run_id = str((final or {}).get("_run_id") or "")
+        # 幂等键：带 run_id 的运行（checkpoint 续跑 / 重放）只记一条事件；
+        # 没有 run_id 的普通运行每次都是一次新的观察，照常各记一条。
         record_career_flow_run(epi, jd_title=(final or {}).get("jd_title", ""),
                                status=report.get("status", ""),
                                status_code=_match_status_code(report),
-                               direction=report.get("direction", ""))
+                               direction=report.get("direction", ""),
+                               operation_id=f"career_flow_run:{run_id}" if run_id else None)
         distill_procedural_sops(epi, ProceduralMemory())   # 达 min_support 次「适合」即沉淀 SOP
         return {"ok": True, "skipped": False, "node": "memory"}
     except Exception as exc:
@@ -425,8 +429,10 @@ def jd_analyze_node(state: CareerState) -> dict:
     if state.get("jd_struct"):
         analysis = legacy_to_analysis(jd, state.get("jd_struct"))
     else:
+        # 回退值与 jd_parser.analyze_jd 的默认一致（deterministic）；shadow 只做对照日志、
+        # 不改变结果，需要时由部署显式设置 JD_ANALYZER_MODE。
         mode = "deterministic" if state.get("skip_llm", True) else os.environ.get(
-            "JD_ANALYZER_MODE", "shadow")
+            "JD_ANALYZER_MODE", "deterministic")
         analysis = analyze_jd(jd, mode=mode)
     data = analysis.model_dump(mode="json")
     patch = {
@@ -790,16 +796,23 @@ def get_graph():
     return _COMPILED
 
 
-def _finalize_memory(out: dict) -> dict:
-    """统一收尾记忆写入，把成功/跳过/失败明确放回 state。"""
+def _finalize_memory(out: dict, *, learn: bool = True) -> dict:
+    """统一收尾记忆写入，把成功/跳过/失败明确放回 state。
+
+    ``learn=False``（模型 / MCP 工具路径）：不写 career_flow_run 事件、不沉淀 SOP，
+    把这次运行当作只读查询。
+    """
     prior = out.get("memory_status") or {}
     if prior.get("ok") and not prior.get("skipped"):
         return out
     budget_reason = (out.get("_budget") or {}).get("reason")
-    if out.get("fatal_error") or budget_reason:
-        reason = out.get("fatal_reason") or budget_reason or "workflow incomplete"
+    if not learn:
         status: OperationStatus = {
-            "ok": True, "skipped": True, "node": "memory", "error": reason}
+            "ok": True, "skipped": True, "node": "memory",
+            "error": "learning disabled for tool path"}
+    elif out.get("fatal_error") or budget_reason:
+        reason = out.get("fatal_reason") or budget_reason or "workflow incomplete"
+        status = {"ok": True, "skipped": True, "node": "memory", "error": reason}
     else:
         status = _learn_from_flow(out)
     action = "write_ok" if status.get("ok") and not status.get("skipped") else (
@@ -894,6 +907,11 @@ def _route_after_today(state: CareerState) -> str:
 def _mark_route(state: CareerState, label: str, *, router: str) -> dict:
     """把分支选择写入 state 供 trace/UI 用。仅 router 调用，节点函数不直接调。"""
     route_taken = ROUTE_LABELS.get(label, label)
+    # [L3] replay 幂等：checkpoint 续跑会再次经过 router，已记录过同一决策就不再追加
+    # route_history / trace（2026-10-11 之前续跑后会出现重复的路由记录）。
+    if any(item.get("router") == router and item.get("code") == label
+           for item in state.get("route_history") or []):
+        return {"_route_code": label, "route_taken": route_taken}
     return {
         "_route_code": label,
         "route_taken": route_taken,
@@ -1002,11 +1020,12 @@ def get_routed_graph():
 
 def run_career_flow_routed(jd_text: str, *, jd_title: str = "未命名 JD",
                            skip_llm: bool = True, budget: dict = None,
-                           run_id: str = None) -> dict:
+                           run_id: str = None, learn: bool = True) -> dict:
     """带条件路由版的 CareerFlow。失败/短 JD 不会拖累下游节点。
 
     [L3] ``budget``（``make_budget()``）开启循环级预算闸（超限优雅降级）；
     ``run_id`` 开启每节点 checkpoint 落盘，崩溃后用 ``resume_career_flow(run_id)`` 续跑。
+    ``learn=False``：不写记忆、不沉淀 SOP（模型 / MCP 工具路径用）。
     """
     state: CareerState = {
         "jd_text": jd_text,
@@ -1023,7 +1042,7 @@ def run_career_flow_routed(jd_text: str, *, jd_title: str = "未命名 JD",
     if run_id is not None:
         state["_run_id"] = run_id           # [L3] checkpoint / resume
     final = get_routed_graph().invoke(state)
-    return _finalize_memory(dict(final))
+    return _finalize_memory(dict(final), learn=learn)
 
 
 def resume_career_flow(run_id: str) -> dict:

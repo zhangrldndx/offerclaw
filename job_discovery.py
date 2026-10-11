@@ -92,7 +92,7 @@ def extract_jd(raw: str) -> Dict[str, object]:
     hits = analysis.keyword_names()
     duties = "\n".join(analysis.responsibilities)
     requirements = "\n".join(
-        item.text for item in analysis.requirements if item.kind != "responsibility"
+        item.text for item in analysis.requirements if item.role == "requirement"
     )
 
     career_domain = None

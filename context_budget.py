@@ -19,8 +19,15 @@ import re
 
 
 def estimate_tokens(text: str) -> int:
-    """粗估 token 数（中文保守按 1 字≈1 token 量级；宁可早降级也不爆窗）。"""
-    return len(text or "")
+    """粗估 token 数：中文按 1 字≈1 token（保守），其余字符按 3 个≈1 token。
+
+    2026-10-11 之前直接返回字符数：对英文 / 代码 / JSON 偏保守 3 倍以上，对中文和
+    模型窗口的关系也没有体现。仍然宁可估多不估少。
+    """
+    value = text or ""
+    cjk = sum(1 for ch in value if "一" <= ch <= "鿿")
+    other = len(value) - cjk
+    return cjk + (other + 2) // 3
 
 
 def fit_to_budget(blocks: list[dict], max_chars: int) -> dict:

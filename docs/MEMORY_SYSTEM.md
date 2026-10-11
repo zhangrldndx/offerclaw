@@ -42,13 +42,13 @@ SOP 生命周期为 `candidate -> active -> suspended|archived`。默认至少 3
 | 字段 | 含义 |
 |---|---|
 | `event_id` / `seq` | 全局事件身份与增量读取序号 |
-| `schema_version` / `event_type` | Schema 版本与类型 |
+| `schema_version` / `kind` | Schema 版本与事件类型（代码里的字段名是 `kind`，信封禁止额外字段） |
 | `occurred_at` / `recorded_at` / `business_date` | 发生时间、记录时间与业务日期 |
 | `actor` / `source` / `traffic_origin` | 操作者、入口和 organic/test/replay 来源 |
-| `operation_id` / `correlation_id` / `causation_id` | 幂等、同链路关联和因果关系 |
+| `operation_id` / `causation_id` / `conversation_id` | 幂等键、因果关系、所属会话 |
 | `target_context_id` | 事件适用的职业目标 |
-| `entity_type` / `entity_id` / `entity_version` | 业务实体及版本 |
-| `payload` | 按事件类型校验的内容 |
+| `entity_type` / `entity_id` | 业务实体（没有单独的实体版本字段，版本在 payload 里） |
+| `archived` / `payload` | 自动化流量归档标记；按事件类型校验的内容 |
 
 原文通过 `evidence_snapshots` 按内容哈希去重保存，事件只引用快照。Pydantic 会校验枚举、日期、引用、数值范围和类型化内容；不能迁移的旧记录进入隔离区。
 
@@ -79,13 +79,13 @@ suitable | stretch | not_recommended | unknown
 - 衰减：阶段兴趣默认 30 天半衰期，推断偏好默认 90 天半衰期；
 - 失效或替代：新事实或用户纠正让旧结论退出当前使用；
 - 归档：180 天无新支持的行为推断和 SOP 默认不再参与建议；
-- 删除：删除事件或记忆及其派生关系，并写入最小 tombstone，防止索引重建时复活。
+- 删除：删除事件或记忆及其派生关系，并写入最小 tombstone。事件正文和不再被引用的快照原文会被物理清空，只保留信封用于审计；被用户删除或暂停的派生记忆、SOP 在后续自动蒸馏里保持原生命周期，不会被重新激活（显式写入除外）。
 
 确认事实和原始学习记录不会仅因时间经过自动删除。明确约束在用户修改或有效期结束前不衰减。
 
 ## 6. 召回
 
-建议场景默认只读取当前目标和仍生效的记忆。SOP 先按目标、任务类型、岗位类别、阶段、技能、前置条件和禁用条件过滤，再按相关性、效果证据和时效排序，最多返回 3 条。缺少上下文时只返回明确标为通用的 SOP。
+建议场景默认只读取当前目标和仍生效的记忆。SOP 先按目标和触发条件（方向、键值、排除项）过滤，再按衰减后的置信度（成功 / 失败权重经半衰期衰减后的 Beta 平滑值）排序，最多返回 3 条。缺少上下文时只返回明确标为通用的 SOP。SOP 的真实结果来自投递状态变化：进入面试或拿到 offer 记成功，被拒记失败。
 
 个人历史回忆采用结构化、中文词面和向量三路召回：
 

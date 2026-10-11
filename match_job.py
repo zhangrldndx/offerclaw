@@ -23,7 +23,10 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, List, Dict, Optional
 
-from jd_parser import term_in_text
+from jd_parser import (
+    is_candidate_statement, requirement_content_tags, requirement_matches_kinds,
+    requirement_role, term_in_text,
+)
 from domain_status import HardGateStatusCode, SoftConditionStatusCode, requirement_status_code
 
 
@@ -136,6 +139,8 @@ def _analysis_gate_text(jd: str, jd_analysis: dict | None, gate: str) -> str:
     markers = _GATE_MARKERS.get(gate, ())
     for item in jd_analysis.get("requirements") or []:
         if not isinstance(item, dict):
+            continue
+        if requirement_role(item) != "requirement":
             continue
         evidence = "\n".join(
             str(span.get("text") or "") for span in item.get("evidence_spans") or []
@@ -597,8 +602,7 @@ def _semantic_dimension(
     requirements = [
         item for item in (jd_analysis or {}).get("requirements") or []
         if isinstance(item, dict)
-        and str(item.get("kind") or "") in kinds
-        and str(item.get("modality") or "unknown") != "context"
+        and requirement_matches_kinds(item, kinds)
     ]
     if not requirements:
         return "unavailable", [], {}
@@ -676,7 +680,42 @@ def soft_skill_overlap(profile: dict, jd: str,
         return CheckResult("技能重叠", "部分命中", "profile §3/§4 技能证据为空，暂不能判断重叠度")
 
     keyword_items = list((jd_analysis or {}).get("keywords") or [])
-    if keyword_items:
+    requirements = [item for item in (jd_analysis or {}).get("requirements") or []
+                    if isinstance(item, dict) and is_candidate_statement(item)
+                    and "skill" in requirement_content_tags(item)]
+    alternative_groups = [item for item in requirements
+                          if requirement_role(item) == "requirement"
+                          and (item.get("modality") == "alternative"
+                               or len(item.get("alternatives") or []) >= 2)]
+    if alternative_groups:
+        # Keyword counts overweigh a choice such as "Python or Java": every
+        # option and even "任意一种" becomes a separate denominator term.
+        # Treat each source statement as one weighted condition instead.
+        hit = []
+        hit_weight = total_weight = 0.0
+        for requirement in requirements:
+            try:
+                importance = max(0.0, min(1.0, float(requirement.get("priority") or 0.0)))
+            except (TypeError, ValueError):
+                importance = 0.0
+            total_weight += importance
+            related = [item for item in keyword_items if isinstance(item, dict)
+                       and requirement.get("requirement_id") in (item.get("requirement_ids") or [])]
+            matched = [str(skill) for skill in skills if str(skill).strip() and (
+                term_in_text(str(requirement.get("text") or ""), str(skill))
+                or any(
+                    term_in_text(str(candidate), str(skill))
+                    or term_in_text(str(skill), str(candidate))
+                    for item in related
+                    for candidate in [item.get("canonical_name"), *(item.get("surface_forms") or [])]
+                    if candidate
+                )
+            )]
+            if matched:
+                hit_weight += importance
+                hit.extend(value for value in matched if value not in hit)
+        coverage = hit_weight / total_weight if total_weight else 0.0
+    elif keyword_items:
         weighted_hits: dict[str, float] = {}
         total_weight = 0.0
         requirement_by_id = {
@@ -694,12 +733,16 @@ def soft_skill_overlap(profile: dict, jd: str,
             # not skills. Keep unlinked legacy terms only when explicitly
             # classified as technology.
             if related and not any(
-                str(value.get("kind") or "") in {"skill", "nice_to_have"}
+                is_candidate_statement(value)
+                and "skill" in requirement_content_tags(value)
                 for value in related
             ):
                 continue
-            if not related and str(item.get("category") or "") != "technology":
-                continue
+            if not related:
+                source_roles = set(item.get("source_roles") or [])
+                if (str(item.get("category") or "") != "technology"
+                        or source_roles and source_roles <= {"background", "unknown"}):
+                    continue
             canonical = str(item.get("canonical_name") or "").strip()
             forms = [str(value).strip() for value in (item.get("surface_forms") or [])]
             try:
@@ -724,7 +767,12 @@ def soft_skill_overlap(profile: dict, jd: str,
         hit_weight = sum(weighted_hits.values())
         coverage = hit_weight / total_weight if total_weight else 0.0
     else:
-        hit = [s for s in skills if term_in_text(jd, str(s))]
+        skill_text = "\n".join(
+            str(item.get("text") or "") for item in (jd_analysis or {}).get("requirements") or []
+            if isinstance(item, dict) and is_candidate_statement(item)
+            and "skill" in requirement_content_tags(item)
+        ) if jd_analysis and "requirements" in jd_analysis else jd
+        hit = [s for s in skills if term_in_text(skill_text, str(s))]
         hit_weight = float(len(hit))
         total_weight = float(max(1, len(skills)))
         coverage = hit_weight / total_weight
@@ -806,8 +854,11 @@ def soft_project_fit(profile: dict, jd: str,
     project_skills = profile.get("项目技能") or []
     lexical_project_hits: list[str] = []
     if project_skills:
-        jd_lower = jd.lower()
-        hits = [skill for skill in project_skills if str(skill).lower() in jd_lower]
+        candidate_text = "\n".join(
+            str(item.get("text") or "") for item in (jd_analysis or {}).get("requirements") or []
+            if isinstance(item, dict) and is_candidate_statement(item)
+        ) if jd_analysis and "requirements" in jd_analysis else jd
+        hits = [skill for skill in project_skills if term_in_text(candidate_text, str(skill))]
         if len(hits) >= 2:
             return CheckResult(
                 "项目契合", "命中",

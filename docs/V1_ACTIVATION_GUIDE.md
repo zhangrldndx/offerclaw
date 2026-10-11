@@ -27,7 +27,9 @@ cd /Users/<user>/path/to/offerclaw
 `.env.local` 已配置：
 
 ```dotenv
-RAG_ROUTER_MODE=intelligent_shadow
+# RAG_ROUTER_MODE 已无效（2026-10-11 订正）：路由灰度开关已删除，线上只有语义规划一条路径，
+# 环境变量不能把用户流量降级回旧规则路由；下面这行只是历史记录。
+# RAG_ROUTER_MODE=intelligent_shadow
 JD_ANALYZER_MODE=shadow
 RAG_PAPER_PROFILE=paper_quality
 RAG_RERANK_EN_ONNX_DIR=~/.cache/modelscope/hub/models/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1
@@ -66,6 +68,10 @@ RAG_PAPER_PROFILE=baseline
 重启服务后生效。
 
 ## 3. 如何使用智能语义路由
+
+> **本节为历史记录（2026-10-11 订正）**：下文描述的 `intelligent_shadow` 影子采样、Canary 对比和
+> `RAG_ROUTER_MODE=intelligent` 切换条件，对应的是 v4 之前的灰度阶段。现在主 UI 已经只走语义
+> 规划器，旧规则路由 `rule_plan_query` 仅作离线基线，没有可切换的线上开关。
 
 当前 GPT 规划在真实复杂问题上仍出现约 8 秒 deadline 超时，因此不能在“不影响性能”
 的条件下直接全量接管主 UI。主 UI 的 `intelligent_shadow` 已经在使用智能规划器收集

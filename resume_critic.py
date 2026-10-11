@@ -45,6 +45,9 @@ def keyword_coverage(resume_md: str, jd_keywords: list) -> dict:
     total_weight = 0.0
     for item in (jd_keywords or []):
         if isinstance(item, dict):
+            source_roles = set(item.get("source_roles") or [])
+            if source_roles and source_roles <= {"background", "unknown"}:
+                continue
             name = str(item.get("canonical_name") or "").strip()
             forms = [str(value).strip() for value in (item.get("surface_forms") or [])
                      if str(value).strip()]

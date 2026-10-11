@@ -18,10 +18,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from structured_llm import StructuredCallMeta, TextCaller, call_structured
+from jd_parser import is_candidate_statement, requirement_content_tags, requirement_role
 
 
 SEMANTIC_MATCH_SCHEMA_VERSION = "semantic-match-v1"
-SEMANTIC_MATCHER_VERSION = "evidence-aligner-v1"
+SEMANTIC_MATCHER_VERSION = "evidence-aligner-v2"
 
 _CACHE_LOCKS_GUARD = threading.Lock()
 _CACHE_LOCKS: dict[str, threading.Lock] = {}
@@ -159,13 +160,17 @@ def _eligible_requirements(jd_analysis: dict[str, Any]) -> list[dict[str, Any]]:
         text = _clean_text(item.get("text"), 1200)
         # Hard qualifications remain fully deterministic. Context statements
         # and negated requirements are not candidate capabilities.
-        if (not requirement_id or not text or kind == "hard"
-                or modality == "context"):
+        tags = requirement_content_tags(item)
+        role = requirement_role(item)
+        if (not requirement_id or not text or not is_candidate_statement(item)
+                or not (set(tags) & {"skill", "experience"} or role == "responsibility")):
             continue
         out.append({
             "requirement_id": requirement_id,
             "text": text,
             "kind": kind,
+            "role": role,
+            "content_tags": tags,
             "modality": modality,
             "priority": item.get("priority", 0.0),
         })
@@ -174,7 +179,7 @@ def _eligible_requirements(jd_analysis: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _input_hash(jd_analysis: dict[str, Any]) -> str:
     stable = [{key: item.get(key) for key in (
-        "requirement_id", "text", "kind", "modality", "priority"
+        "requirement_id", "text", "kind", "role", "content_tags", "modality", "priority"
     )} for item in _eligible_requirements(jd_analysis)]
     return hashlib.sha256(json.dumps(
         stable, ensure_ascii=False, sort_keys=True,
@@ -243,7 +248,7 @@ def _ground(requirements: list[dict[str, Any]], evidence: list[ProfileEvidence],
         relation: Relation = item.relation
         # A named skill is not proof that the user performed a responsibility
         # or accumulated experience. Keep that distinction deterministic.
-        if (requirement["kind"] in {"experience", "responsibility"}
+        if (("experience" in requirement["content_tags"] or requirement["role"] == "responsibility")
                 and relation in {"direct", "transferable"}
                 and cited
                 and all(value.evidence_type in {

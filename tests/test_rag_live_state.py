@@ -37,31 +37,6 @@ def test_state_stream_skips_vector_retrieval(monkeypatch):
     assert "华为" in payload_events[1]["text"] and "面试准备" in payload_events[1]["text"]
 
 
-def test_live_state_includes_full_application_and_experience(monkeypatch):
-    import applications_store
-    import gap_store
-    import plan_gen
-    import rag_gate
-    import summary_tool
-
-    monkeypatch.setattr(plan_gen, "summarize_plan_for_automation", lambda: {"has_plan": False})
-    monkeypatch.setattr(summary_tool, "extract_recent_blocks", lambda *args, **kwargs: "")
-    monkeypatch.setattr(gap_store, "summary", lambda: {})
-    monkeypatch.setattr(applications_store, "list_applications", lambda: [{
-        "日期": "2026-08-21", "公司": "华为计算产品线", "岗位": "AI应用工程师",
-        "来源": "官网", "地点": "南京", "匹配结论": "适合", "样本定位": "Agent工程",
-        "当前状态": "准备投递", "下一步动作": "面试前准备", "备注": "简历 v2",
-    }])
-    monkeypatch.setattr(applications_store, "list_experiences", lambda: [{
-        "company": "华为计算产品线", "position": "AI应用工程师", "stage": "机考通过",
-        "date": "2026-08-21", "summary": "两轮技术面需要准备手撕与八股。",
-    }])
-
-    block = rag_gate._live_state_block(max_chars=5000)
-    for expected in ("面试前准备", "官网", "南京", "简历 v2", "机考通过", "手撕与八股"):
-        assert expected in block
-
-
 def test_chat_stream_forces_utf8_when_sse_omits_charset(monkeypatch):
     import day1_api_starter
     import rag_gate

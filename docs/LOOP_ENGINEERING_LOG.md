@@ -82,10 +82,10 @@
 - **改动定位**：`run_career_flow_routed`（`:481-493`）入口加 `BudgetContext`（step/token/wall），每节点后检查决定是否继续；关键节点（gap/plan/resume）后把 `CareerState`（`:40-59` 已是完整 TypedDict）快照落盘（`.offerclaw/checkpoints/{run_id}_{node}.json`，复用 `io_utils` 原子写）；新增 `resume_career_flow(run_id, from_node)` 读检查点续跑。
 - **量化**：**故障注入**——跑到第 k 节点 kill → resume 成功率；注入预算超限 → 是否优雅中止记 `budget_exhausted` 而非空转；前序节点失败 → 流程级降级是否跳过依赖分支。
 - **对应八股**：`_12_harness_scenarios.md`（时间预算失控、状态丢失）；`_10/11_harness`（Control / Persist 层、resumable execution）。
-- **简历话术**：「为 8 节点 CareerFlow 加 **step/wall 预算 + 节点级 checkpoint + 断点续跑**，用**故障注入**（中途 kill、预算超限）验证恢复成功率与优雅降级」。
+- **简历话术**：「为 10 节点 CareerFlow 加 **step/wall 预算 + 节点级 checkpoint + 断点续跑**，用**故障注入**（预算截断模拟中途崩溃、预算超限）验证恢复成功率与优雅降级」。（2026-10-11 订正：测试里的"崩溃"是用 `max_steps` 预算截断模拟的，没有真正 kill 进程。）
 - **✅ 完成（2026-06-22）**：
   - 改动（`career_flow.py`）：`CareerState` 声明 `_budget`/`_run_id` 两个 channel（否则 LangGraph 不跨节点传）；`node_guard` 扩展为 **fail-soft + 预算闸 + checkpoint** 三合一——预算耗尽则跳过节点记 `skipped_budget_exhausted`（优雅降级），否则执行后计步 + 原子写 state 快照；新增 `make_budget(max_steps, max_wall_s)` / `_budget_exhausted` / `_checkpoint`（复用 `io_utils.atomic_write_json`）/ `load_checkpoint` / `resume_career_flow(run_id)`（从最后检查点 replay 续跑）；`run_career_flow_routed(..., budget=, run_id=)` 新增可选参数。checkpoint 落 `.offerclaw/checkpoints/`（已 gitignore）。
-  - 量化（故障注入，`tests/test_loop_l3_budget_resume.py` 7 测全过）：① `max_steps=3` → match 后下游 plan/today/resume **优雅跳过**（`plan_outline` 缺失、trace 有 `skipped_budget_exhausted`）；② 模拟崩溃只剩 checkpoint → `resume_career_flow` **续跑到完成**（`plan_outline` 恢复）；无 checkpoint → `FileNotFoundError`；不传参 → 行为同改造前。career_flow 相关 27 测零回归。
+  - 量化（故障注入，`tests/test_loop_l3_budget_resume.py` 7 测全过）：① `max_steps=4`（订正：原文写 3）→ match 后下游 plan/today/resume **优雅跳过**（`plan_outline` 缺失、trace 有 `skipped_budget_exhausted`）；② 模拟崩溃只剩 checkpoint → `resume_career_flow` **续跑到完成**（`plan_outline` 恢复）；无 checkpoint → `FileNotFoundError`；不传参 → 行为同改造前。career_flow 相关 27 测零回归。
   - 诚实标注：预算实现 **step + wall 两维**；token 维需真实 LLM token 计数，而 CareerFlow 默认 `skip_llm=True` 无 token 流——token 预算见 L5（内循环 ReAct 有真实 LLM 调用）。
 
 ### ✅ L4 — Procedural 记忆激活（SOP 闭环）【中价值，补完三层记忆】
@@ -158,7 +158,7 @@
 
 **推送前对抗审计加固（2026-06-22，4 视角并行复查后修）**：
 1. **L5 `_truncate_tool_result` 严格 ≤limit**：原 `full[:limit] + marker` 因 marker 约 6 字符实际超限——改为 `full[:limit-len(marker)] + marker`，测试去掉 +10 容差改严格 `≤limit`。
-2. **L3 resume 幂等**：原 `resume_career_flow` 从头重放会重算 match/plan/resume（非确定性场景结果可能不一致）——给 `match_node`/`plan_node`/`resume_node` 加「已算过则跳过」幂等闸，resume 变为「跳过已完成节点真续跑」而非全量重放。
+2. **L3 resume 幂等**：原 `resume_career_flow` 从头重放会重算 match/plan/resume（非确定性场景结果可能不一致）——给 `match_node`/`plan_node`/`resume_node` 加「已算过则跳过」幂等闸，resume 变为「从头重放、已完成节点按幂等闸跳过」——图仍从入口节点走一遍，只是已有结果的节点不重算（2026-10-11 订正：不是 LangGraph checkpointer 那种从下一个节点精确续跑；审批图用的 SqliteSaver 才是）。
 3. **L1 测试加强**：显式断言 `repeat_count==[0,1,2,3,4]`（证明计数持续累加不归零、封顶行为可见），escalation 持续性。
 4. **L6 测试加强**：新增端到端——纠正值（83 而非原错值 0）确实落库 episodic 并被回流教训取出。
 全部修复后 **397 passed** 零回归。其余审计 warning（部分测试可更强 / fit_to_budget 前置条件未校验 / SOP 注入静默失败）评估为可接受，留作后续。

@@ -307,11 +307,20 @@ class _CircuitBreaker:
                 return True, "half_open"
             return True, "closed"
 
-    def record(self, failed: bool, state: str) -> None:
+    def record(self, failed: bool | None, state: str) -> None:
+        """Close the slot ``allow()`` opened.
+
+        ``failed=None`` means "no information about the provider" (the call
+        never reached it: queue timeout, local deadline, submit failure).  In
+        half-open state that only releases the probe slot so the next caller
+        can probe again; in closed state it does not touch the window.
+        """
         now = time.monotonic()
         with self._lock:
             if state == "half_open":
                 self._half_open_inflight = False
+                if failed is None:
+                    return
                 if failed:
                     self._open_until = now + self.open_seconds
                 else:
@@ -319,7 +328,7 @@ class _CircuitBreaker:
                     self._window.clear()
                     self._bad_windows = 0
                 return
-            if state != "closed":
+            if state != "closed" or failed is None:
                 return
             self._window.append(bool(failed))
             if len(self._window) < self.window_size:
@@ -369,10 +378,22 @@ class _BoundedLane:
         allowed, circuit_state = breaker.allow()
         if not allowed:
             return _ExecutionResult(status="circuit_open", circuit_state=circuit_state)
+        # 2026-10-11：allow() 之后无论走哪条返回路径都必须 record()，否则半开探测
+        # 的 inflight 标志永远不复位，熔断器直到进程重启都不会恢复。
+        # outcome[0] is None 表示"没碰到 provider"（排队超时、本地 deadline、提交失败），
+        # 这类情况只释放探测槽位，不计入失败窗口。
+        outcome: list[bool | None] = [None]
+        try:
+            return self._run_admitted(fn, deadline=deadline, queue_timeout=queue_timeout,
+                                      circuit_state=circuit_state, outcome=outcome)
+        finally:
+            breaker.record(outcome[0], circuit_state)
 
+    def _run_admitted(self, fn: Callable[[], str | None], *, deadline: float,
+                      queue_timeout: float, circuit_state: str,
+                      outcome: list[bool | None]) -> _ExecutionResult:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            breaker.record(True, circuit_state)
             return _ExecutionResult(status="deadline", circuit_state=circuit_state)
         admission_timeout = min(max(0.0, queue_timeout), remaining)
         queued_at = time.monotonic()
@@ -398,7 +419,6 @@ class _BoundedLane:
             future = self.executor.submit(context.run, wrapped)
         except Exception:
             self.capacity.release()
-            breaker.record(True, circuit_state)
             return _ExecutionResult(status="provider_error", circuit_state=circuit_state)
         future.add_done_callback(lambda _f: self.capacity.release())
 
@@ -420,7 +440,7 @@ class _BoundedLane:
             cancelled = future.cancel()
             if not cancelled:
                 future.add_done_callback(self._count_late)
-            breaker.record(True, circuit_state)
+            outcome[0] = True
             return _ExecutionResult(
                 status="timeout", queue_ms=queue_ms, started=True,
                 late=not cancelled, circuit_state=circuit_state,
@@ -431,20 +451,20 @@ class _BoundedLane:
             cancelled = future.cancel()
             if not cancelled:
                 future.add_done_callback(self._count_late)
-            breaker.record(True, circuit_state)
+            outcome[0] = True
             return _ExecutionResult(
                 status="timeout", queue_ms=queue_ms, started=True,
                 late=not cancelled, circuit_state=circuit_state,
             )
         except Exception:
-            breaker.record(True, circuit_state)
+            outcome[0] = True
             return _ExecutionResult(
                 status="provider_error", queue_ms=queue_ms, started=True,
                 circuit_state=circuit_state,
             )
 
         status = "ok" if value is not None else "empty"
-        breaker.record(status != "ok", circuit_state)
+        outcome[0] = status != "ok"
         return _ExecutionResult(
             value=value, status=status, queue_ms=queue_ms,
             provider_ms=provider_ms, started=True, circuit_state=circuit_state,

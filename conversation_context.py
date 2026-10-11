@@ -224,6 +224,11 @@ def record_successful_turn(conversation_id: str, result: dict[str, Any], *,
         if item.get("entity_type")
     ))
     store = store or MemoryStore()
+    try:
+        # 顺手清理过期回合（2026-10-11 之前 purge 没有任何调用者，表会无限增长）
+        store.purge_expired_conversation_turns(_cutoff())
+    except Exception:
+        pass
     return store.append_conversation_turn(
         conversation_id=conversation_id,
         turn_id=turn_id or new_id("turn"),

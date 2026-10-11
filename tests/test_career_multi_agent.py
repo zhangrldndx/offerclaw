@@ -87,10 +87,16 @@ def portfolio_env(tmp_path, monkeypatch):
 
     saved_plans = []
 
-    def fake_save(content, edited_by_user=False):
+    saved_operations = {}
+
+    def fake_save(content, edited_by_user=False, operation_id=None, note=""):
+        if operation_id and operation_id in saved_operations:
+            return saved_operations[operation_id]
         path = tmp_path / f"plan_{len(saved_plans) + 1}{'_user' if edited_by_user else ''}.md"
         path.write_text(content, encoding="utf-8")
         saved_plans.append(path)
+        if operation_id:
+            saved_operations[operation_id] = str(path)
         return str(path)
 
     monkeypatch.setattr(plan_gen, "save_plan", fake_save)
@@ -701,3 +707,56 @@ def test_agent_api_scope_and_sse_start(portfolio_env, monkeypatch):
     assert changed.status_code == 200
     assert changed.json()["artifact"]["status"] == "ready_for_approval"
     assert changed.json()["review_contract"]["criteria"][-1]["source"] == "user_requirement"
+
+
+def test_commit_node_is_idempotent_across_retries(portfolio_env, monkeypatch):
+    """save_plan 成功、checkpoint 未落盘就崩溃 → 重试复用同一份文件（2026-10-11）。"""
+    monkeypatch.setattr(agents, "_call_llm", _valid_plan_llm)
+    scope = agents.preview_portfolio_scope(allow_llm=False)
+    started = agents.start_agent_flow(task="portfolio_plan", scope_snapshot_id=scope["scope_snapshot_id"],
+                                      start_date="2026-08-22", end_date="2026-09-22")
+    values = dict(agents._get_graph().get_state(
+        {"configurable": {"thread_id": started["thread_id"]}}).values)
+    assert not (values.get("agent_artifact") or {}).get("saved_path")
+    first = agents._commit_node(dict(values))
+    second = agents._commit_node(dict(values))      # 模拟崩溃后带着旧 state 重试
+    assert first["agent_artifact"]["saved_path"] == second["agent_artifact"]["saved_path"]
+    assert len(portfolio_env["saved_plans"]) == 1
+
+
+def test_agent_flows_can_be_listed_recovered_and_deleted(portfolio_env, monkeypatch):
+    monkeypatch.setattr(agents, "_call_llm", _valid_plan_llm)
+    scope = agents.preview_portfolio_scope(allow_llm=False)
+    started = agents.start_agent_flow(task="portfolio_plan", scope_snapshot_id=scope["scope_snapshot_id"],
+                                      start_date="2026-08-22", end_date="2026-09-22")
+    waiting = agents.list_agent_flows(status="waiting_approval")
+    assert any(item["thread_id"] == started["thread_id"] for item in waiting)
+    # 等待审批的线程不会被 recover 推进
+    recovered = agents.recover_agent_flow(started["thread_id"])
+    assert recovered["status"] == "waiting_approval"
+    assert agents.cleanup_agent_flows(max_age_days=1) == []    # 刚创建、且在等待审批：不清理
+    assert agents.delete_agent_flow(started["thread_id"]) is True
+    with pytest.raises(KeyError):
+        agents.get_agent_flow(started["thread_id"])
+    assert agents.delete_agent_flow(started["thread_id"]) is False
+
+
+def test_sse_start_emits_thread_id_in_meta(portfolio_env, monkeypatch):
+    monkeypatch.setattr(agents, "_call_llm", _valid_plan_llm)
+    client = TestClient(app)
+    preview = client.post("/api/agent/plan/scopes/preview", json={
+        "instruction": "", "application_ids": [], "include_profile_goals": True,
+    })
+    started = client.post("/api/agent/flows/start", json={
+        "task": "portfolio_plan", "scope_snapshot_id": preview.json()["scope_snapshot_id"],
+        "start_date": "2026-08-22", "end_date": "2026-09-22",
+    })
+    events = [json.loads(line[6:]) for line in started.text.splitlines() if line.startswith("data: ")]
+    meta = events[0]
+    assert meta["type"] == "meta" and meta["thread_id"]
+    done = next(x for x in events if x["type"] == "done")
+    assert done["thread_id"] == meta["thread_id"]
+    listed = client.get("/api/agent/flows", params={"status": "waiting_approval"}).json()["items"]
+    assert any(item["thread_id"] == meta["thread_id"] for item in listed)
+    assert client.delete(f"/api/agent/flows/{meta['thread_id']}").status_code == 200
+    assert client.get(f"/api/agent/flows/{meta['thread_id']}").status_code == 404

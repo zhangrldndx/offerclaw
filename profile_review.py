@@ -686,6 +686,16 @@ class ProfileRepository:
             self.export_current()
         except Exception as exc:
             export_error = str(exc)
+        # 画像编辑事件是在事务里直接插入的，绕过了 record_business_event 的蒸馏 / 索引触发；
+        # 这里补上（2026-10-11）。
+        try:
+            from memory_layers import EpisodicMemory, SemanticMemory, distill_to_semantic
+            from memory_search import schedule_index_event
+            base_dir = str(self.store.base_dir)
+            schedule_index_event(event["event_id"], store=self.store)
+            distill_to_semantic(EpisodicMemory(base_dir), SemanticMemory(base_dir))
+        except Exception:
+            pass
         result = {"status": "ok", **self.current(), "memory_event_id": event["event_id"]}
         if export_error:
             result["export_error"] = export_error

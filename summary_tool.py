@@ -619,7 +619,9 @@ def main():
         log_entries = extract_log_entries(log, date_str)
         reflection["source_log_ids"] = [e["log_id"] for e in log_entries]
         reflection["source_status"] = "valid" if log_entries else "orphaned"
-        seed = f"daily|{date_str}|{datetime.datetime.now().isoformat()}|{out}"
+        # reflection_id 由"日期 + 复盘内容"决定，同一天对同一份内容重跑不会产生新事件
+        # （2026-10-11 之前种子含当前时间，重跑一次就多一条 episodic 事件）
+        seed = f"daily|{date_str}|{hashlib.sha256(out.encode('utf-8')).hexdigest()}"
         reflection["reflection_id"] = "refl_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:20]
         reflection["content_hash"] = hashlib.sha256(out.encode("utf-8")).hexdigest()
         path = save(out, mode, date_str, reflection)

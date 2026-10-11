@@ -67,8 +67,6 @@ def _synth_model() -> str:
 RAG_SYNTH_MODEL = _synth_model()
 
 FALLBACK_LABEL = "⚠️ 此问题知识库未直接覆盖，以下为通用知识回答（未经知识库验证，仅供参考）：\n\n"
-STATE_LABEL = "📂 来源：实时 RAG 状态源（画像/留痕/计划/完整投递/亲历经验/缺口；实时读取，不依赖向量快照）：\n\n"
-LIVE_STATE_SOURCES = ["实时 RAG 状态源（user_profile/daily_log/plans/applications/application_jds/experience_posts）"]
 
 # 个人状态类问题的特征词：命中则在知识库未覆盖时改用"实时文件"作答（双源问答）。
 # 解决"问答只看向量快照、答不了'我最近做了什么'"的断层——状态问题直接现读文件。
@@ -89,93 +87,8 @@ def _is_state_question(question: str) -> bool:
         return any(h in q for h in _STATE_HINTS) or any(h in q for h in _SELF_STATE_HINTS)
 
 
-def _live_state_block(max_chars: int = 6000) -> str:
-    """组装实时状态上下文（确定性现读文件，永不过期）。各段独立容错，整体限长。"""
-    import datetime
-    parts = [f"今天日期：{datetime.date.today().isoformat()}"]
-    try:  # 当前计划：周期/本周/今日任务
-        from plan_gen import summarize_plan_for_automation
-        s = summarize_plan_for_automation()
-        if s.get("has_plan"):
-            cw = s.get("current_week") or {}
-            seg = f"当前学习计划（{s.get('plan_file', '')}，周期 {s.get('period', '')}）"
-            if cw:
-                seg += f"：第{cw.get('n')}周 主题「{cw.get('theme', '')}」，本周交付：{cw.get('deliverable', '')}"
-            if s.get("today_tasks"):
-                seg += "；今日任务：" + "；".join(t[:50] for t in s["today_tasks"][:3])
-            parts.append(seg)
-    except Exception:
-        pass
-    try:  # 近 7 天留痕明细
-        from summary_tool import extract_recent_blocks
-        with open(os.path.join(BASE_DIR, "daily_log.md"), encoding="utf-8") as f:
-            recent = extract_recent_blocks(f.read(), days=7)
-        if recent:
-            parts.append("近 7 天留痕：\n" + recent[:1400])
-    except Exception:
-        pass
-    try:  # 投递池：完整字段，而不是只给公司/状态摘要
-        from applications_store import list_applications, list_experiences
-        rows = list_applications()
-        if rows:
-            def _g(r, k):
-                return next((r[c] for c in r if k in c), "")
-            app_lines = []
-            for r in rows[:8]:
-                line = (f"- {_g(r, '公司')}｜岗位：{_g(r, '岗位')}｜状态：{_g(r, '状态')}"
-                        f"｜日期：{_g(r, '日期')}｜下一步：{_g(r, '下一步') or '—'}")
-                for label, key in (("来源", "来源"), ("地点", "地点"),
-                                   ("匹配结论", "匹配结论"), ("方向", "样本定位"),
-                                   ("进展备注", "备注")):
-                    value = _g(r, key)
-                    if value and value != "—":
-                        line += f"｜{label}：{value}"
-                app_lines.append(line)
-            parts.append("真实投递记录（applications.md，实时）：\n" + "\n".join(app_lines))
-        else:
-            parts.append("真实投递记录：暂无")
-
-        experiences = list_experiences()
-        if experiences:
-            parts.append("亲历投递经验（experience_posts，实时）：\n" + "\n".join(
-                f"- {e.get('company')}｜{e.get('position')}｜阶段：{e.get('stage')}｜"
-                f"日期：{e.get('date')}｜总结：{(e.get('summary') or '')[:700]}"
-                for e in experiences[:8]
-            ))
-    except Exception:
-        pass
-    try:  # 投递管理派生的活动 JD 学习目标
-        from application_jd_store import plan_gaps_text, plan_targets
-        target_data = plan_targets()
-        if target_data.get("total"):
-            parts.append(
-                f"学习目标：投递管理中 {target_data['total']} 条活动 JD\n"
-                + plan_gaps_text(max_chars=1200)
-            )
-    except Exception:
-        pass
-    try:  # 画像头部
-        with open(os.path.join(BASE_DIR, "user_profile.md"), encoding="utf-8") as f:
-            parts.append("画像摘录：\n" + f.read()[:700])
-    except Exception:
-        pass
-    return "\n\n".join(parts)[:max_chars]
-
-
-def _state_messages(question: str, live_block: str, weak_chunks: list) -> list:
-    bg = ""
-    if weak_chunks:
-        bg = ("\n\n知识库弱相关片段（未必准确，仅参考）：\n"
-              + "\n\n".join(f"[背景{i+1}]\n{c[:300]}" for i, c in enumerate(weak_chunks[:2])))
-    return [
-        {"role": "system", "content": (
-            "你是 OfferClaw 的个人状态问答助手。用户在问 ta 自己的状态/进展/计划/投递，"
-            "请**只依据下面的「实时状态」作答**（刚从用户状态文件现读，绝对最新）；"
-            "实时状态里没有的信息就直说没有记录，不要编造。回答简洁、分点。\n\n"
-            "========== 实时状态 ==========\n" + live_block + bg
-        )},
-        {"role": "user", "content": question},
-    ]
+# 2026-10-11：删除了 _live_state_block / _state_messages。它们是 v3 之前"实时状态源"的
+# 拼装代码，生产路径早已改走 rag_multi_source.execute_plan 的结构化读取器，只剩测试在调。
 
 
 def query_keywords(question: str) -> list:
@@ -1679,6 +1592,21 @@ def gated_query_stream(question: str, top_k: int = 5, *,
         )
         planning_ms = (time.perf_counter() - t0) * 1000
         route_names = [f"{route.source}.{route.operation}" for route in plan.routes]
+        if plan.decision == "error":
+            yield _stage_event(
+                "planning", "error", "检索路径规划失败",
+                detail="内部规划未通过校验，未读取数据",
+                elapsed_ms=planning_ms,
+            )
+            yield {"type": "meta", **_plan_meta(
+                plan, planning_ms=planning_ms, in_kb=False, mode="planning_error",
+                sources=[], matched_by=None, best_distance=None,
+                source_status={}, coverage={}, freshness="",
+                answer_action="abstain",
+            )}
+            yield {"type": "error", "code": "planning_error",
+                   "error": plan.clarification, "incomplete": True}
+            return
         yield _stage_event(
             "planning", "completed", "检索路径规划完成",
             detail=(f"已确定 {len(route_names)} 条只读路径" if route_names
@@ -1937,9 +1865,9 @@ def gated_query_stream(question: str, top_k: int = 5, *,
                "service_mode": (plan.intent_frame.service_mode if plan else "explain"),
                "coverage": {}, "freshness": "", "latency_ms": {}}
         if can_fallback:
-            yield {"type": "delta", "text": FALLBACK_LABEL + f"（检索异常：{e}）"}
+            yield {"type": "delta", "text": FALLBACK_LABEL + f"（检索异常：{type(e).__name__}）"}
         else:
-            yield {"type": "delta", "text": f"⚠️ 内部只读查询失败：{e}。未使用通用知识替代个人事实。"}
+            yield {"type": "delta", "text": f"⚠️ 内部只读查询失败：{type(e).__name__}。未使用通用知识替代个人事实。"}
         yield {"type": "done"}
 
 
@@ -2061,6 +1989,16 @@ def gated_query(question: str, top_k: int = 5, *,
             question, context=context, conversation_id=conversation_id,
         )
         planning_ms = (time.perf_counter() - t0) * 1000
+
+        if plan.decision == "error":
+            return {
+                "query": question, "in_kb": False, "mode": "planning_error",
+                "answer": plan.clarification, "sources": [], "matched_by": None,
+                "best_distance": None, "retrieval_count": 0,
+                "source_status": {}, "coverage": {}, "freshness": "",
+                "answer_action": "abstain",
+                **_plan_meta(plan, planning_ms=planning_ms),
+            }
 
         if plan.decision == "clarify":
             return {
@@ -2184,7 +2122,7 @@ def gated_query(question: str, top_k: int = 5, *,
         if not _allows_general_fallback(plan):
             return {
                 "query": question, "in_kb": False, "mode": "retrieval_error",
-                "answer": f"⚠️ 内部只读查询失败：{e}。未使用通用知识替代个人事实。",
+                "answer": f"⚠️ 内部只读查询失败：{type(e).__name__}。未使用通用知识替代个人事实。",
                 "sources": [], "matched_by": None, "best_distance": None,
                 "retrieval_count": 0, "planner_mode": "fallback", "routes": [],
                 "service_mode": (plan.intent_frame.service_mode if plan else "recall"),
@@ -2195,7 +2133,7 @@ def gated_query(question: str, top_k: int = 5, *,
         except Exception:
             ans = None
         return {"query": question, "in_kb": False, "mode": "general_fallback",
-                "answer": FALLBACK_LABEL + (ans or f"（检索异常：{e}）"),
+                "answer": FALLBACK_LABEL + (ans or f"（检索异常：{type(e).__name__}）"),
                 "sources": [], "matched_by": None, "best_distance": None, "retrieval_count": 0,
                 "planner_mode": "fallback", "routes": [], "source_status": {},
                 "coverage": {}, "freshness": "", "latency_ms": {}}

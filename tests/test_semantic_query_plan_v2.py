@@ -154,7 +154,7 @@ def test_hidden_recent_log_route_remains_executable_but_not_plannable(monkeypatc
         ),
         semantic_ranker=lambda *_args, **_kwargs: ([], {"status": "empty"}),
     )
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert "route_not_plannable" in plan.fallback_reason
 
 
@@ -169,7 +169,7 @@ def test_recall_cannot_use_general_knowledge_as_personal_fact(monkeypatch):
         ),
         semantic_ranker=lambda *_args, **_kwargs: ([], {"status": "empty"}),
     )
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert "recall_requires_personal_source" in plan.fallback_reason
 
 
@@ -193,7 +193,7 @@ def test_required_entity_uses_registry_producer_dependency(monkeypatch):
         llm_call=lambda _prompt: json.dumps(payload, ensure_ascii=False),
         semantic_ranker=lambda *_args, **_kwargs: ([], {"status": "empty"}),
     )
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert "missing_required_entity" in plan.fallback_reason
 
     payload["tasks"].insert(1, {

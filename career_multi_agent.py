@@ -578,16 +578,30 @@ def _number(value: Any, default: float) -> float:
 
 
 def _plan_capacity(profile: dict, memory_context: dict) -> dict[str, float]:
-    """Resolve configured capacity without letting the model invent availability."""
+    """Resolve configured capacity without letting the model invent availability.
+
+    画像里的"每日可投入小时"是用户声明；记忆里 ``execution:observed_capacity``
+    （``memory_layers._distill_execution_capacity`` 写入，字段 observed_days /
+    median_minutes / completion_rate）是从每日执行记录统计出来的实际容量。
+    2026-10-11 之前这里读的是不存在的 ``execution_capacity`` / ``weekday_hours``，
+    观测容量从未生效。现在：观测到 3 天以上且有中位投入时间时，工作日容量取
+    "声明值"和"观测中位数"的较小者，避免计划按从未兑现过的时长排。
+    """
     weekday = _number(profile.get("工作日每日可投入小时"), 3.0)
     weekend = _number(profile.get("周末每日可投入小时"), 5.0)
     for item in memory_context.get("semantic") or []:
-        if item.get("memory_key") != "execution_capacity":
+        if item.get("memory_key") != "execution:observed_capacity":
             continue
         value = item.get("value") or {}
-        if isinstance(value, dict):
-            weekday = _number(value.get("weekday_hours"), weekday)
-            weekend = _number(value.get("weekend_hours"), weekend)
+        if not isinstance(value, dict):
+            continue
+        try:
+            observed_days = int(value.get("observed_days") or 0)
+            median_minutes = float(value.get("median_minutes") or 0)
+        except (TypeError, ValueError):
+            continue
+        if observed_days >= 3 and median_minutes > 0:
+            weekday = min(weekday, max(0.5, round(median_minutes / 60.0, 1)))
     return {"weekday": min(24.0, max(0.5, weekday)),
             "weekend": min(24.0, max(0.5, weekend))}
 
@@ -1696,7 +1710,12 @@ def _commit_node(state: AgentState) -> dict:
         from plan_gen import save_plan
 
         content = _portfolio_trace(artifact["content_md"], state["scope_snapshot"])
-        path = save_plan(content, edited_by_user=bool(state.get("edited_by_user")))
+        # operation_id 让"save_plan 成功、checkpoint 未落盘就崩溃"的重试复用同一份文件，
+        # 而不是再写一份（2026-10-11 修复）。
+        path = save_plan(
+            content, edited_by_user=bool(state.get("edited_by_user")),
+            operation_id=f"plan-approve:{artifact['artifact_id']}:r{int(state.get('artifact_revision') or 0)}",
+        )
         artifact["content_md"] = content
     elif artifact.get("kind") == "portfolio_plan":
         from io_utils import atomic_write_text
@@ -1939,10 +1958,26 @@ def _interrupt_value(snapshot) -> dict:
     return {}
 
 
+_thread_locks: dict[str, threading.RLock] = {}
+
+
+def _thread_lock(thread_id: str) -> threading.RLock:
+    """每个 Agent 线程一把锁（2026-10-11 之前是一把全局锁，所有审批任务串行）。
+
+    SqliteSaver 自带连接级锁，不同线程的 graph.invoke 可以并发；同一线程的
+    "查状态 → 决定 → invoke" 必须在同一把锁里完成，避免并发提交都通过校验。
+    """
+    with _runtime_lock:
+        lock = _thread_locks.get(thread_id)
+        if lock is None:
+            lock = _thread_locks[thread_id] = threading.RLock()
+        return lock
+
+
 def get_agent_flow(thread_id: str) -> dict:
     graph = _get_graph()
     config = {"configurable": {"thread_id": thread_id}}
-    with _runtime_lock:
+    with _thread_lock(thread_id):
         snapshot = graph.get_state(config)
     values = dict(snapshot.values or {})
     if not values:
@@ -1981,7 +2016,8 @@ def start_agent_flow(*, task: str, scope_snapshot_id: str = "", application_id: 
                      revision_note: str = "", resume_scope: str = "full_resume",
                      project_repo_url: str = "", project_text: str = "",
                      project_name: str = "", stage_project_memory: bool = False,
-                     resume_source_text: str = "") -> dict:
+                     resume_source_text: str = "", thread_id: str = "") -> dict:
+    """``thread_id`` 可由调用方预先生成（API 在 meta 事件里先下发，断线也找得回）。"""
     if task not in {"portfolio_plan", "resume"}:
         raise ValueError("task 必须是 portfolio_plan 或 resume")
     if task == "resume" and resume_scope not in {"full_resume", "project_section"}:
@@ -1997,7 +2033,7 @@ def start_agent_flow(*, task: str, scope_snapshot_id: str = "", application_id: 
         from review_protocol import make_requirement
 
         requirements.append(make_requirement(revision_note, source="start"))
-    thread_id = _token("agent")
+    thread_id = thread_id or _token("agent")
     initial: AgentState = {
         "thread_id": thread_id, "agent_task": task, "workflow_version": "v2",
         "scope_snapshot": scope, "application_id": application_id,
@@ -2018,7 +2054,7 @@ def start_agent_flow(*, task: str, scope_snapshot_id: str = "", application_id: 
     }
     graph = _get_graph()
     config = {"configurable": {"thread_id": thread_id}}
-    with _runtime_lock:
+    with _thread_lock(thread_id):
         graph.invoke(initial, config=config)
     return get_agent_flow(thread_id)
 
@@ -2027,21 +2063,117 @@ def continue_agent_flow(thread_id: str, *, decision: str,
                         edited_content_md: str = "", change_request: str = "",
                         remember_preference: bool = False,
                         artifact_revision: int | None = None) -> dict:
-    current = get_agent_flow(thread_id)
-    if current["status"] == "completed" and current.get("artifact", {}).get("saved_path"):
-        return current
-    if not current.get("interrupt"):
-        raise RuntimeError("该 Agent 线程当前不在审批等待状态")
-    if artifact_revision is not None and artifact_revision != current.get("artifact_revision"):
-        raise RuntimeError("草稿版本已变化，请刷新后再提交操作")
-    payload = {"decision": decision, "edited_content_md": edited_content_md,
-               "change_request": change_request,
-               "remember_preference": bool(remember_preference)}
     graph = _get_graph()
     config = {"configurable": {"thread_id": thread_id}}
-    with _runtime_lock:
+    # 查状态和执行在同一把线程锁里：并发提交只有一个能通过"仍在审批等待"的校验
+    with _thread_lock(thread_id):
+        current = get_agent_flow(thread_id)
+        if current["status"] == "completed" and current.get("artifact", {}).get("saved_path"):
+            return current
+        if not current.get("interrupt"):
+            raise RuntimeError("该 Agent 线程当前不在审批等待状态")
+        if artifact_revision is not None and artifact_revision != current.get("artifact_revision"):
+            raise RuntimeError("草稿版本已变化，请刷新后再提交操作")
+        payload = {"decision": decision, "edited_content_md": edited_content_md,
+                   "change_request": change_request,
+                   "remember_preference": bool(remember_preference)}
         graph.invoke(Command(resume=payload), config=config)
-    return get_agent_flow(thread_id)
+        return get_agent_flow(thread_id)
+
+
+def recover_agent_flow(thread_id: str) -> dict:
+    """崩溃恢复：checkpoint 显示还有待执行节点、且不在审批等待时，从下一个节点继续。
+
+    LangGraph 的 ``invoke(None, config)`` 会从 checkpoint 记录的 ``next`` 继续，
+    已完成的节点不会重跑；已在等待审批或已完成的线程原样返回。
+    """
+    graph = _get_graph()
+    config = {"configurable": {"thread_id": thread_id}}
+    with _thread_lock(thread_id):
+        current = get_agent_flow(thread_id)
+        if current.get("interrupt") or not current.get("next"):
+            return current
+        graph.invoke(None, config=config)
+        return get_agent_flow(thread_id)
+
+
+def delete_agent_flow(thread_id: str) -> bool:
+    """物理删除一个 Agent 线程的全部 checkpoint（含持久化在 State 里的画像 / 日志 / JD 原文）。"""
+    _get_graph()
+    with _thread_lock(thread_id):
+        try:
+            get_agent_flow(thread_id)
+        except KeyError:
+            return False
+        _checkpointer.delete_thread(thread_id)
+        return True
+
+
+def cleanup_agent_flows(*, max_age_days: int = 30) -> list[str]:
+    """清理 ``max_age_days`` 天没更新、且已完成 / 出错的线程（2026-10-11）。
+
+    审批 State 里持久化了画像、最近日志、JD 原文等隐私内容，此前没有 TTL 和删除接口。
+    仍在等待审批的线程不动，由用户决定。
+    """
+    _get_graph()
+    cutoff = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=max(1, int(max_age_days)))
+    latest: dict[str, str] = {}
+    try:
+        for item in _checkpointer.list(None):
+            thread_id = str((item.config or {}).get("configurable", {}).get("thread_id") or "")
+            stamp = str((item.checkpoint or {}).get("ts") or "")
+            if thread_id and stamp > latest.get(thread_id, ""):
+                latest[thread_id] = stamp
+    except Exception:
+        return []
+    removed: list[str] = []
+    for thread_id, stamp in latest.items():
+        try:
+            updated = _dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=_dt.timezone.utc)
+        if updated > cutoff:
+            continue
+        try:
+            flow = get_agent_flow(thread_id)
+        except Exception:
+            continue
+        if flow.get("status") in {"completed", "error"} and delete_agent_flow(thread_id):
+            removed.append(thread_id)
+    return removed
+
+
+def list_agent_flows(*, status: str = "", limit: int = 50) -> list[dict]:
+    """列出 checkpoint 库里的 Agent 线程（按最近更新倒序），可按状态过滤。
+
+    之前刷新页面就找不到"待审批"的线程入口，只能靠前端内存里的 thread_id。
+    """
+    _get_graph()
+    seen: list[str] = []
+    try:
+        for item in _checkpointer.list(None, limit=max(limit * 20, 200)):
+            thread_id = str((item.config or {}).get("configurable", {}).get("thread_id") or "")
+            if thread_id and thread_id not in seen:
+                seen.append(thread_id)
+    except Exception:
+        return []
+    out: list[dict] = []
+    for thread_id in seen:
+        try:
+            flow = get_agent_flow(thread_id)
+        except Exception:
+            continue
+        if status and flow.get("status") != status:
+            continue
+        out.append({key: flow.get(key) for key in (
+            "thread_id", "task", "status", "artifact_revision", "resume_scope", "next")}
+            | {"artifact_status": (flow.get("artifact") or {}).get("status", ""),
+               "artifact_kind": (flow.get("artifact") or {}).get("kind", "")})
+        if len(out) >= limit:
+            break
+    return out
 
 
 def resume_agent_flow(thread_id: str, *, decision: str,

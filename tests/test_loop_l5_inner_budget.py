@@ -46,9 +46,16 @@ def test_key_fields_too_big_falls_back():
 
 # ── 上下文预算闸 ─────────────────────────────────────────────
 
-def test_messages_chars_sums_content():
+def test_messages_chars_counts_tool_call_arguments_too():
+    """2026-10-11 起按整条消息序列化计数：assistant 消息里的 tool_calls.arguments 也算进预算。"""
     msgs = [{"role": "user", "content": "ab"}, {"role": "tool", "content": "cde"}]
-    assert _messages_chars(msgs) == 5
+    plain = _messages_chars(msgs)
+    assert plain >= 5
+    with_args = _messages_chars(msgs + [{"role": "assistant", "content": None,
+                                         "tool_calls": [{"id": "c1", "type": "function",
+                                                         "function": {"name": "match_jd",
+                                                                      "arguments": "x" * 500}}]}])
+    assert with_args - plain > 500
 
 
 def test_budget_condition_detects_overflow():
@@ -58,9 +65,16 @@ def test_budget_condition_detects_overflow():
 
 # ── 接线断言（_llm_step 的 HTTP 直连 mock 成本高，沿用 A4 源码断言模式）──
 
-def test_budget_and_truncate_wired_into_llm_step():
-    import inspect
-    src = inspect.getsource(react_agent._llm_step)
-    assert "ctx_budget_exhausted" in src                  # 预算预检止损已接线
-    assert "_truncate_tool_result(result)" in src         # 智能截断已替换硬截 [:2000]
-    assert "[:2000]" not in src                            # 旧硬截已移除
+def test_budget_exhaustion_stops_loop_with_explicit_reason(monkeypatch):
+    """预算预检止损接进 _llm_step：超预算时 stop_reason=ctx_budget，不再靠源码字符串断言。"""
+    import day1_api_starter
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ZHIPU_API_KEY", "")
+    monkeypatch.setattr(react_agent, "REACT_MAX_CTX_CHARS", 10)       # 系统提示词就已超预算
+    calls = []
+    monkeypatch.setattr(day1_api_starter, "chat_completion",
+                        lambda *a, **k: calls.append(1) or {"choices": [{"message": {"content": "x"}}]})
+    out = react_agent._llm_step("hi", react_agent.REGISTRY, max_steps=3)
+    assert out["stop_reason"] == "ctx_budget" and "ctx_budget_exhausted" in out["errors"]
+    assert "max_steps_reached" not in out["errors"]       # 不再双重标记
+    assert len(calls) <= 1                                 # 最多只有一次收尾总结调用，没有工具轮

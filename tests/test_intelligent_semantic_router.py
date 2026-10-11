@@ -216,7 +216,7 @@ def test_intelligent_planner_failure_fails_closed_even_with_a_high_scoring_proto
         llm_call=lambda _payload: "not-json",
         semantic_ranker=ranker,
     )
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert plan.routes == []
     assert plan.confidence_factors["prototype_execution_allowed"] is False
 
@@ -258,7 +258,7 @@ def test_registry_injection_is_rejected_and_visible(monkeypatch):
         llm_call=lambda _: bad,
         semantic_ranker=lambda *args, **kwargs: ([], {"status": "empty"}),
     )
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert plan.routes == []
     assert "arbitrary_storage_target" in plan.fallback_reason
 
@@ -410,7 +410,7 @@ def test_semantic_plan_rejects_route_with_missing_required_entity(monkeypatch):
         semantic_ranker=lambda *args, **kwargs: ([], {"status": "empty"}),
     )
 
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert plan.routes == []
     assert plan.fallback_reason
 
@@ -431,7 +431,7 @@ def test_semantic_plan_rejects_nested_storage_target(monkeypatch, forbidden_filt
         semantic_ranker=lambda *args, **kwargs: ([], {"status": "empty"}),
     )
 
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert plan.routes == []
     assert plan.fallback_reason
 
@@ -452,7 +452,7 @@ def test_answer_plan_requires_an_answer_source(monkeypatch, role):
         semantic_ranker=lambda *args, **kwargs: ([], {"status": "empty"}),
     )
 
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert plan.routes == []
     assert plan.fallback_reason
 
@@ -468,7 +468,7 @@ def test_general_fallback_is_evidence_gate_only_not_semantic_route(monkeypatch):
         semantic_ranker=lambda *args, **kwargs: ([], {"status": "empty"}),
     )
 
-    assert plan.decision == "clarify"
+    assert plan.decision == "error"
     assert plan.routes == []
     assert plan.fallback_reason
 

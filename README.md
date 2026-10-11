@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/tests-1659%20passed-success?style=flat&logo=pytest&logoColor=white" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1764%20passed-success?style=flat&logo=pytest&logoColor=white" alt="Tests">
   <img src="https://img.shields.io/badge/RAG_in--dist_R%401-89%25-brightgreen?style=flat" alt="RAG in-distribution R@1">
   <img src="https://img.shields.io/badge/routes-91-blue?style=flat" alt="Routes">
   <img src="https://img.shields.io/badge/version-V4-purple?style=flat" alt="Version">
@@ -43,7 +43,7 @@
 
 <table align="center">
 <tr>
-  <td align="center"><strong>1,659</strong><br><sub>测试通过</sub></td>
+  <td align="center"><strong>1,764</strong><br><sub>测试通过</sub></td>
   <td align="center"><strong>91</strong><br><sub>FastAPI 路由</sub></td>
   <td align="center"><strong>89%</strong><br><sub>RAG R@1</sub></td>
   <td align="center"><strong>3327</strong><br><sub>RAG chunks</sub></td>
@@ -133,7 +133,7 @@ Final v4 上 Quality 的 **R@1 没有提高**（A/C 均为 59/80）；主要收�
 | 记忆 | 原子写 + 损坏可恢复 + 并发锁 | 损坏静默吞 → 失败可见 + 沉淀不丢 |
 | 数据/CI | 状态原子写 + 评测门禁 | 半截损坏 + 手动跑 → 原子化 + 提交即拦截 |
 
-**47 个专项故障注入测试 + 1,659 全量测试通过 + CI 门禁**（`.github/workflows/ci.yml`）。
+**47 个专项故障注入测试 + 1,764 全量测试通过 + CI 门禁**（`.github/workflows/ci.yml`）。
 
 ### 多 Agent 架构 · Supervisor 编排(2026-07)
 
@@ -171,7 +171,7 @@ Final v4 上 Quality 的 **R@1 没有提高**（A/C 均为 59/80）；主要收�
          适合投递    中长期可转向    暂不建议
               │          │          │
               ▼          ▼          ▼
-        full path  plan+today  gap-only  → END
+        full path  plan+today  application_suggest → END
               │          │          │
               └──────────┴──────────┘
                          │
@@ -232,7 +232,7 @@ JD 半自动抽取会先用轻量请求抓正文；遇到 SPA 招聘页时，`jo
 python doctor.py                  # 12 项环境与文件健康检查
 python verify_pipeline.py         # 6 步主链路端到端冒烟
 python eval_match.py              # match_job 评估（status acc / direction acc）
-python -m pytest tests/ -q        # 1,659 tests passed / 54 skipped
+python -m pytest tests/ -q        # 1,764 tests passed / 45 skipped
 python verify_docs.py             # 4 份关键文档指标口径一致性巡检
 python normalize_applications.py  # applications.md 投递表 schema 校验
 ```
@@ -346,14 +346,14 @@ curl localhost:8000/api/trace/{trace_id}
 |---|---|
 | **Agent 核心** | Python 3.10+ · OpenAI 兼容 Chat API（百炼 / 代理 / 智谱 fallback）· 仅 `requests`，无 LangChain / LlamaIndex |
 | **RAG** | 本地 bge-base-zh 向量 + BM25 + RRF + bge-reranker + answerability 判据重排 · HyDE 双通道 · ChromaDB 本地持久化 |
-| **API** | FastAPI + Uvicorn · **91 个路由装饰器**（86 个唯一项目路径）· Server-Sent Events 流式 · Swagger UI |
+| **API** | FastAPI + Uvicorn · **94 个路由装饰器**（88 个唯一项目路径）· Server-Sent Events 流式 · Swagger UI |
 | **Orchestration** | CareerFlow 使用 LangGraph 10 业务节点 StateGraph；生产 `/api/query` 使用 `rag_api.py` + `rag_gate.py` 显式管线，RAG 4 节点图仅作实验/演示 |
 | **Tool Layer (V4)** | `tools_registry.py` 6 个 OpenAI 兼容 Tool · `react_agent.py` deterministic + LLM 双模式 · `mcp_server.py` 手写 MCP Streamable HTTP 服务端 |
 | **Observability (V4)** | JSONL trace + `read_trace` / `list_traces` / `trace_career_flow` + 3 个新 API |
 | **JD 抓取** | `requests` 快速通道 + Playwright Headless Chromium 兜底（覆盖字节 / 阿里 / 腾讯等 SPA 招聘页） |
 | **State** | Markdown 文件 + `memory.json` 跨会话上下文 + `profiles/p*.json` 多 Persona · `profile_loader.py` 集中 13 字段解析 + mtime 缓存 + JSON Schema 校验 |
 | **Memory (V4)** | 三层 `memory_layers.py`：Episodic（JSONL）+ Semantic（JSON KV）+ Procedural（学到的 SOP） |
-| **Testing** | **1,659 tests passed**（54 skipped，需显式外部/E2E、私有评估包或本地运行资产）· `match_eval_set.json`（30 个合成样本）· `rag_bench_set.json`（100 题同分布）+ `rag_bench_paraphrase_set.json`（52 题口语化回归集）· 六域 24 例产品验收 · `domain_matrix_corpus.json`（跨域泛化矩阵） |
+| **Testing** | **1,764 tests passed**（45 skipped，需显式外部/E2E、私有评估包或本地运行资产）· `match_eval_set.json`（30 个合成样本）· `rag_bench_set.json`（100 题同分布）+ `rag_bench_paraphrase_set.json`（52 题口语化回归集）· 六域 24 例产品验收 · `domain_matrix_corpus.json`（跨域泛化矩阵） |
 | **运行平台** | 本地 / JVS Claw（文件空间 + 定时任务） |
 
 ---
@@ -364,7 +364,7 @@ curl localhost:8000/api/trace/{trace_id}
 
 | 指标 | 当前值 | 来源 / 备注 |
 |---|---|---|
-| **全量测试** | **1,659 tests passed** (54 skipped) | `python -m pytest tests/ -q` |
+| **全量测试** | **1,764 tests passed** (45 skipped) | `python -m pytest tests/ -q` |
 | **跨域泛化矩阵** | 8 合成画像 × 16 JD=128 对:崩溃 0 · 劫持 1/112(已知缺陷) · 对角主方向 11/16(miss 全为命名变体 fail-safe;画像全合成,诚实标注) | `eval_domain_matrix.py` |
 | **Agent 消融/对照** | 记忆/执行追踪消融:最坏情况(连续无推进)重复建议率 **100%→33%**、9 次主动升级,记忆注入成本 ≈105 tokens/次;E1 三臂(n=12 植入项,temp=0):自查 = 同模独立 10/12(独立性单变量零增益)· **跨模型 12/12**(多样性以精度换召回) | `eval_memory_ablation.py` · `eval_critic_llm_arms.py` · 结果 `docs/agent_eval/` |
 | **match_job 合成规则回归** | status **100%** · direction **100%** | `python eval_match.py`（30 条虚构画像/JD × 3 档；不代表真实招聘效果） |
@@ -437,7 +437,7 @@ offerclaw/
 │   profiles/p1_demo_ai.json / p2 / p3
 │   chroma_db/ · logs/ · memory.json   ← .gitignore
 │
-├─ tests/                # 1,659 tests passed（含 RAG/Agent 工程化故障注入测试）
+├─ tests/                # 1,764 tests passed（含 RAG/Agent 工程化故障注入测试）
 │
 └─ docs/
     architecture.md · v3_changelog.md · RESUME_PROJECT.md
@@ -521,7 +521,7 @@ offerclaw/
 
 ## API Reference
 
-> 当前代码含 91 个路由装饰器、86 个唯一项目路径（同一路径的不同 HTTP 方法分别注册）；完整运行时 Swagger 在 `/docs`。
+> 当前代码含 94 个路由装饰器、88 个唯一项目路径（同一路径的不同 HTTP 方法分别注册）；完整运行时 Swagger 在 `/docs`。
 
 <details>
 <summary><strong>展开查看完整路由清单</strong></summary>

@@ -109,6 +109,14 @@ def _evidence_role(source_type: str, text: str) -> str:
     return "supporting_record"
 
 
+def _redact_before_embedding(text: str) -> str:
+    try:
+        from rag_multi_source import redact_private_text
+        return redact_private_text(text)
+    except Exception:
+        return text
+
+
 def _chunks(text: str, size: int = 1600, overlap: int = 160) -> list[str]:
     if len(text) <= size: return [text]
     step = size - overlap
@@ -155,7 +163,9 @@ def index_event(event_id: str, *, store: MemoryStore | None = None) -> dict[str,
         store.delete_search_chunks(event_id)
         return {"status": "missing", "event_id": event_id}
     from rag_tools import get_embeddings_batch
-    chunks = _chunks(doc["text"])
+    # 2026-10-11：个人原文送远程 embedding 之前先脱敏（联系方式 / 账号 / 密钥形态）；
+    # 词面检索走本地未脱敏文档，不受影响。
+    chunks = _chunks(_redact_before_embedding(doc["text"]))
     vectors = get_embeddings_batch(chunks)
     rows = _chunk_rows(doc, chunks, vectors, _embedding_profile())
     with _INDEX_LOCK:
@@ -288,7 +298,8 @@ def search_personal_memory(query: str, *, purpose: str = "recall", limit: int = 
                            target_context_id=None if include_archived else target)
     excluded = exclude_event_ids or set()
     docs = [doc for doc in docs if doc["id"] not in excluded and
-            (not exclude_operation_id or doc.get("operation_id") != exclude_operation_id)]
+            # 聊天事件的 operation_id 形如 "<request_id>:user"；按"相等或前缀"排除当前问题
+            (not exclude_operation_id or not str(doc.get("operation_id") or "").startswith(exclude_operation_id))]
     if _experience_recall(query):
         actual = [doc for doc in docs if doc.get("evidence_role") != "planned"]
         if actual:

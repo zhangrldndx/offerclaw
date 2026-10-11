@@ -37,14 +37,29 @@ if BASE_DIR not in sys.path:
 from tools_registry import REGISTRY
 
 # 协议版本协商：客户端请求的版本在支持列表内则回显，否则回落到基线版本。
+# 2026-10-11：基线改为最新的 2025-06-18（规范建议不支持时回复"自己支持的最新版本"），
+# 与下面"拒绝 JSON-RPC 批处理"的行为一致（批处理在 2025-06-18 已移除）。
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26")
-DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
-SERVER_INFO = {"name": "offerclaw-mcp", "version": "1.0.0"}
+SERVER_INFO = {"name": "offerclaw-mcp", "version": "1.1.0"}
 SERVER_INSTRUCTIONS = (
     "OfferClaw 求职 Agent 的工具集：JD 匹配三档结论、JD 抽取、简历骨架、"
-    "今日建议、投递记录查询、CareerFlow 全流程。所有工具确定性执行、不调 LLM。"
+    "今日建议、投递记录查询、CareerFlow 全流程。工具本体是确定性逻辑；"
+    "部署若启用 JD_ANALYZER_MODE=shadow，match_jd / extract_jd 会顺带调一次 JD 解析模型"
+    "（结果不影响返回）。经本服务调用的 career_flow 不写记忆。"
 )
+
+# 每个工具的 MCP annotations（2025-03-26 起支持）：只读 / 幂等 / 是否碰私人数据。
+TOOL_ANNOTATIONS = {
+    "match_jd": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    "extract_jd": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    "resume_skeleton": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    # today_advice 会更新执行追踪记录（同日幂等），不算只读
+    "today_advice": {"readOnlyHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_applications": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    "career_flow": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+}
 
 # Origin 白名单：本机来源；无 Origin（curl / 服务端调用）放行。
 _ALLOWED_ORIGIN_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
@@ -69,11 +84,16 @@ def origin_allowed(origin: str | None) -> bool:
 
 def tool_to_mcp_schema(tool) -> dict:
     """OpenAI function schema → MCP tool 声明：parameters 本就是 JSON Schema，直接复用。"""
-    return {
+    out = {
         "name": tool.name,
+        "title": tool.name.replace("_", " "),
         "description": tool.description,
         "inputSchema": tool.parameters or {"type": "object", "properties": {}},
     }
+    annotations = TOOL_ANNOTATIONS.get(tool.name)
+    if annotations:
+        out["annotations"] = dict(annotations)
+    return out
 
 
 def _ok(msg_id, result: dict) -> dict:
@@ -114,10 +134,14 @@ def _handle_tools_call(msg_id, params: dict) -> dict:
     is_error = isinstance(out, dict) and "error" in out
     text = json.dumps(out, ensure_ascii=False, default=str)
     # 规范：工具执行失败放 result.isError，不升级为协议错误（LLM 可读错误自行决策）
-    return _ok(msg_id, {
+    # 2025-06-18 起可附带 structuredContent，客户端可直接按 JSON 消费。
+    result = {
         "content": [{"type": "text", "text": text}],
         "isError": is_error,
-    })
+    }
+    if isinstance(out, dict):
+        result["structuredContent"] = out
+    return _ok(msg_id, result)
 
 
 def handle_mcp_message(raw_body: bytes) -> tuple[int, dict | None]:
@@ -144,6 +168,12 @@ def handle_mcp_message(raw_body: bytes) -> tuple[int, dict | None]:
     # 通知（无 id）：规范要求 202 Accepted 无响应体
     if msg_id is None:
         return 202, None
+    # 客户端发来的 JSON-RPC 响应（有 id、没有 method、带 result/error）：规范同样要求 202
+    if not method and ("result" in msg or "error" in msg):
+        return 202, None
+    # JSON-RPC 允许按位置传参，但本服务所有方法都按名字取参：数组一律 -32602，不再 500
+    if not isinstance(params, dict):
+        return 200, _err(msg_id, INVALID_PARAMS, "params 必须是 JSON 对象（本服务不支持按位置传参）")
 
     if method == "initialize":
         return 200, _handle_initialize(msg_id, params)

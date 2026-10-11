@@ -138,16 +138,44 @@ def _field_confidence(parsed: dict) -> dict[str, dict[str, str]]:
     return out
 
 
-def _match_payload(jd_text: str, title: str, jd_analysis: dict | None = None) -> dict:
+def _semantic_in_preview_enabled() -> bool:
+    """预览 / 提交是否沿用 ``/api/match`` 的语义对齐。
+
+    默认开启，这样"岗位匹配"卡和"投递管理"里保存的快照是同一套结论。对齐结果按
+    JD 分析哈希 + 画像证据哈希缓存在磁盘，用户先跑过 /api/match 时这里直接命中缓存，
+    不会多调一次模型。pytest 下默认关闭以免测试触网，显式设 MATCH_SEMANTIC_PREVIEW=1 可开。
+    """
+    raw = os.environ.get("MATCH_SEMANTIC_PREVIEW", "").strip()
+    if raw:
+        return raw == "1"
+    return not os.environ.get("PYTEST_CURRENT_TEST")
+
+
+def _match_payload(jd_text: str, title: str, jd_analysis: dict | None = None,
+                   *, use_semantic: bool | None = None) -> dict:
+    """规则匹配 + （可选）语义对齐，和 ``/api/match`` 走同一条计算路径。
+
+    2026-10-11 之前这里只跑纯规则匹配，而 ``/api/match`` 用了语义对齐，用户在匹配卡上
+    看到的结论可能和投递管理里保存的不一样。
+    """
     from match_job import format_report, run_match
     from profile_loader import load_profile
 
+    enabled = _semantic_in_preview_enabled() if use_semantic is None else bool(use_semantic)
     if not jd_analysis:
         from jd_parser import analyze_jd
-        jd_analysis = analyze_jd(jd_text).model_dump(mode="json")
+        jd_analysis = analyze_jd(jd_text, mode="deterministic").model_dump(mode="json")
+    profile = load_profile(include_evidence=enabled)
+    semantic_status = "not_requested"
+    semantic_payload = None
+    if enabled:
+        from semantic_matcher import align_requirements
+        semantic = align_requirements(profile, jd_analysis, enabled=True)
+        semantic_status = semantic.status
+        semantic_payload = semantic.model_dump(mode="json")
     report = run_match(
-        load_profile(), jd_text, jd_title=title or "未命名 JD",
-        jd_analysis=jd_analysis,
+        profile, jd_text, jd_title=title or "未命名 JD",
+        jd_analysis=jd_analysis, semantic_alignment=semantic_payload,
     )
     from domain_status import match_status_code
     return {
@@ -158,6 +186,8 @@ def _match_payload(jd_text: str, title: str, jd_analysis: dict | None = None) ->
         "gap_list": report.gap_list or {},
         "suggestions": report.suggestions or [],
         "requirement_analysis": report.requirement_analysis or {},
+        "matching_mode": "semantic" if semantic_status == "completed" else "deterministic",
+        "semantic_status": semantic_status,
     }
 
 

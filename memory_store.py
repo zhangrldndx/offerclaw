@@ -722,7 +722,15 @@ class MemoryStore:
                         target_context_id: str = "global", evidence_ids: list[str] | None = None,
                         opposing_evidence_ids: list[str] | None = None,
                         replace_evidence: bool = False,
-                        expires_at: str | None = None) -> dict[str, Any]:
+                        expires_at: str | None = None,
+                        revive_deleted: bool = False) -> dict[str, Any]:
+        """Insert or update one semantic memory.
+
+        A row the user deleted or suspended keeps that lifecycle: automatic
+        distillation must not resurrect it just because the source events
+        still exist.  Only an explicit write (``revive_deleted=True``, used by
+        ``SemanticMemory.set``) may bring it back.
+        """
         stamp = now_iso(); memory_id = new_id("sem")
         encoded_value = json.dumps(value, ensure_ascii=False)
         with self.transaction() as conn:
@@ -730,6 +738,9 @@ class MemoryStore:
                 "SELECT * FROM semantic_memories WHERE memory_key=? AND target_context_id=?",
                 (key, target_context_id),
             ).fetchone()
+            if (existing and existing["lifecycle"] in {"deleted", "suspended"}
+                    and not revive_deleted):
+                return self.get_semantic(key, target_context_id=target_context_id) or {}
             if existing:
                 memory_id = existing["memory_id"]
                 known_evidence = {row[0] for row in conn.execute(
@@ -841,24 +852,33 @@ class MemoryStore:
         return bool(cur.rowcount)
 
     def upsert_sop(self, name: str, body: str, trigger: dict[str, Any], *,
-                   target_context_id: str = "global", lifecycle: str = "candidate") -> dict[str, Any]:
+                   target_context_id: str = "global",
+                   lifecycle: str | None = None) -> dict[str, Any]:
+        """Insert or refresh one SOP.
+
+        ``lifecycle=None`` keeps the lifecycle an existing row already has, so
+        re-distilling candidates cannot push a manually activated (or deleted)
+        SOP back to ``candidate``.  New rows default to ``candidate``.
+        """
         stamp = now_iso(); sop_id = new_id("sop")
         with self.transaction() as conn:
             existing = conn.execute(
-                "SELECT sop_id FROM procedural_sops WHERE name=? AND target_context_id=?",
+                "SELECT sop_id,lifecycle FROM procedural_sops WHERE name=? AND target_context_id=?",
                 (name, target_context_id),
             ).fetchone()
             if existing:
                 sop_id = existing[0]
+                kept = lifecycle or existing[1]
                 conn.execute(
                     "UPDATE procedural_sops SET body=?,trigger_json=?,target_context_id=?,lifecycle=?,updated_at=? WHERE sop_id=?",
-                    (body, json.dumps(trigger, ensure_ascii=False), target_context_id, lifecycle, stamp, sop_id),
+                    (body, json.dumps(trigger, ensure_ascii=False), target_context_id, kept, stamp, sop_id),
                 )
             else:
                 conn.execute(
                     """INSERT INTO procedural_sops(sop_id,name,body,trigger_json,target_context_id,lifecycle,created_at,updated_at)
                        VALUES(?,?,?,?,?,?,?,?)""",
-                    (sop_id, name, body, json.dumps(trigger, ensure_ascii=False), target_context_id, lifecycle, stamp, stamp),
+                    (sop_id, name, body, json.dumps(trigger, ensure_ascii=False), target_context_id,
+                     lifecycle or "candidate", stamp, stamp),
                 )
         return self.get_sop(name, target_context_id=target_context_id) or {}
 
@@ -1181,10 +1201,26 @@ class MemoryStore:
                                 "UPDATE evidence_snapshots SET deleted_at=? WHERE snapshot_id=?",
                                 (stamp, snapshot_id),
                             )
+                # 2026-10-11：删除不再只是打标记。事件正文和不再被引用的快照原文物理清空，
+                # 只保留信封（kind / 时间 / 幂等键）用于审计和防复活。
+                if changed:
+                    conn.execute(
+                        "UPDATE events SET payload_json=? WHERE event_id=?",
+                        (json.dumps({"scrubbed": True, "scrubbed_at": stamp}, ensure_ascii=False), object_id),
+                    )
+                    conn.execute(
+                        "UPDATE evidence_snapshots SET content='' WHERE deleted_at IS NOT NULL AND content!=''",
+                    )
             elif object_type == "semantic":
-                changed = conn.execute("UPDATE semantic_memories SET lifecycle='deleted',updated_at=? WHERE memory_id=?", (stamp, object_id)).rowcount
+                changed = conn.execute(
+                    "UPDATE semantic_memories SET lifecycle='deleted',value_json='{}',updated_at=? WHERE memory_id=?",
+                    (stamp, object_id),
+                ).rowcount
             elif object_type == "sop":
-                changed = conn.execute("UPDATE procedural_sops SET lifecycle='deleted',updated_at=? WHERE sop_id=?", (stamp, object_id)).rowcount
+                changed = conn.execute(
+                    "UPDATE procedural_sops SET lifecycle='deleted',body='',updated_at=? WHERE sop_id=?",
+                    (stamp, object_id),
+                ).rowcount
             if changed:
                 conn.execute("INSERT OR REPLACE INTO tombstones VALUES(?,?,?,?,?)",
                              (new_id("del"), object_type, object_id, stamp, reason[:500]))

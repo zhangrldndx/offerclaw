@@ -69,10 +69,24 @@ def test_checkpoint_and_resume(tmp_path, monkeypatch):
     ck = load_checkpoint(run_id)
     assert ck and ck["run_id"] == run_id                    # checkpoint 落盘成功
     assert ck["node"] in {"match", "gap", "job_input", "jd_analyze"}
-    # 崩溃恢复：从最后检查点续跑到完成
+    # 崩溃恢复：从最后检查点续跑到完成（注意：这里的"崩溃"是用预算截断模拟的，没有 kill 进程）
     resumed = resume_career_flow(run_id)
     assert resumed.get("plan_outline")                      # 续跑后完成（plan 节点产出恢复）
-    assert any(t.get("node") == "resume" for t in resumed.get("trace", []))
+    trace = resumed.get("trace", [])
+    # 续跑函数自己写的标记必须说明从哪个检查点重放，而不是任意一条 node=resume 的记录
+    assert any(t.get("node") == "resume" and str(t.get("action", "")).startswith("replay_from=")
+               for t in trace)
+    # 崩溃前已完成的节点不重算：match / jd_analyze 的执行记录各只有一条
+    assert sum(1 for t in trace if t.get("node") == "match"
+               and str(t.get("action", "")).startswith("conclusion=")) == 1
+    assert sum(1 for t in trace if t.get("node") == "jd_analyze") == 1
+    # 之前因预算被跳过的节点这次真的跑了
+    assert any(t.get("node") == "plan" and "weeks" in str(t.get("action", "")) for t in trace)
+    assert not any(t.get("node") == "gap" and t.get("action") == "skipped_budget_exhausted"
+                   for t in trace if trace.index(t) > len(partial.get("trace", [])))
+    # router 重放不重复记账
+    routers = [(r.get("router"), r.get("code")) for r in resumed.get("route_history", [])]
+    assert len(routers) == len(set(routers))
 
 
 def test_resume_without_checkpoint_raises(tmp_path, monkeypatch):

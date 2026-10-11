@@ -28,6 +28,7 @@ from semantic_query_planner import (
     semantic_personal_scope, semantic_task_answer_objects,
     semantic_task_output_contracts, semantic_task_route_roles,
 )
+from structured_llm import StructuredCallMeta
 from system_diagnostics import detect_diagnostic_request
 
 
@@ -104,7 +105,7 @@ class QueryPlan:
     entities: dict[str, Any] = field(default_factory=dict)
     answer_sections: list[str] = field(default_factory=list)
     reason: str = ""
-    decision: str = "answer"  # answer | clarify | fallback
+    decision: str = "answer"  # answer | clarify | fallback | error（规划失败 fail-closed）
     resolver_mode: str = "llm"  # structured_read | semantic | llm | fallback
     candidate_routes: list[dict[str, Any]] = field(default_factory=list)
     clarification: str = ""
@@ -2415,16 +2416,13 @@ def _semantic_failure_fallback(question: str, base: QueryPlan, *,
     Prototype similarity is an offline evaluation signal only. It can never
     authorize a source or turn a write command into a read in production.
     """
-    clarification = (
-        "我还不能可靠判断你希望查询哪一类信息。请说明主要想了解："
-        "OfferClaw 使用方法、你的个人记录，还是通用求职/技术知识？"
-    )
+    clarification = "内部检索路径规划失败，本次未读取数据。请稍后重试。"
     base.intent_frame.routing_assurance = "degraded"
     base.intent_frame.decision_reasons = ["structured_planner_unavailable"]
     return QueryPlan(
         planner_mode="fallback", routes=[], intent_frame=base.intent_frame,
-        entities=base.entities, answer_sections=[], reason="语义规划不可用，准确性优先并保守澄清",
-        decision="clarify", resolver_mode="fallback", candidate_routes=[],
+        entities=base.entities, answer_sections=[], reason="内部语义规划失败，未执行读取",
+        decision="error", resolver_mode="fallback", candidate_routes=[],
         clarification=clarification,
         confidence_factors={
             "prototype_execution_allowed": False,
@@ -2441,11 +2439,24 @@ def _intelligent_plan(question: str, context: list[str], base: QueryPlan, *,
                       llm_call: Callable[[str], str | None] | None,
                       semantic_ranker: Callable[..., Any] | None,
                       context_resolution: dict[str, Any] | None = None) -> QueryPlan:
+    def validate_executable_plan(semantic) -> list[str]:
+        # The projected QueryPlan has its own source/dependency checks. Feed
+        # those errors into the same single repair opportunity before reading.
+        scratch_meta = StructuredCallMeta()
+        scratch = SemanticPlanningOutcome(semantic, scratch_meta, [])
+        projected = _plan_from_semantic(
+            question, base, scratch, context_resolution=context_resolution,
+        )
+        return [] if projected is not None else (
+            scratch_meta.errors or ["query_plan_projection_invalid"]
+        )
+
     outcome = plan_semantically(
         question, context, context_resolution=context_resolution,
         legacy_text_call=llm_call,
         timeout_seconds=float(os.environ.get("RAG_ROUTE_TIMEOUT_SECONDS", "60") or 60),
         lane="online",
+        post_validator=validate_executable_plan,
     )
     plan = _plan_from_semantic(
         question, base, outcome, context_resolution=context_resolution,

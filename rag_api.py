@@ -73,6 +73,23 @@ async def _lifespan(_app: FastAPI):
         MemoryStore().recover_file_operations()
     except Exception:
         _log.warning("memory operation recovery failed", exc_info=True)
+    # 2026-10-11：启动时顺手做两项清理——过期的会话回合、30 天没动且已完成的 Agent 线程
+    try:
+        from conversation_context import _cutoff
+        from memory_store import MemoryStore
+        MemoryStore().purge_expired_conversation_turns(_cutoff())
+    except Exception:
+        _log.warning("conversation turn purge failed", exc_info=True)
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from career_multi_agent import agent_runtime_health, cleanup_agent_flows
+            if agent_runtime_health().get("status") == "ready":
+                removed = cleanup_agent_flows(max_age_days=int(
+                    os.environ.get("OFFERCLAW_AGENT_THREAD_TTL_DAYS", "30") or 30))
+                if removed:
+                    _log.info("cleaned %d stale agent threads", len(removed))
+        except Exception:
+            _log.warning("agent thread cleanup failed", exc_info=True)
     _route_warmup_status.update({
         "status": "offline_only",
         "finished_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -209,6 +226,7 @@ class QueryRequest(BaseModel):
 class QueryResponse(BaseModel):
     query: str
     answer: str
+    status: str = "ok"
     retrieval_count: int
     timestamp: str
     in_kb: bool = True            # P2.5：是否命中知识库
@@ -802,9 +820,9 @@ class ProfileSuggestionDecisionRequest(BaseModel):
 
 
 class AgentRequest(BaseModel):
-    message: str
-    mode: str = "deterministic"  # 'deterministic' | 'llm'
-    max_steps: int = 3
+    message: str = Field(min_length=1, max_length=20000)
+    mode: Literal["deterministic", "llm"] = "deterministic"
+    max_steps: int = Field(default=3, ge=1, le=10)
 
 
 class AgentResponse(BaseModel):
@@ -813,6 +831,8 @@ class AgentResponse(BaseModel):
     mode: str = "deterministic"
     steps: int = 0
     errors: list = []
+    stop_reason: str = ""
+    summary_call: bool = False
 
 
 def _parse_profile(content: str) -> tuple[str, list[str], str, str]:
@@ -954,7 +974,9 @@ async def mcp_endpoint(request: Request):
     if not origin_allowed(request.headers.get("origin")):
         return JSONResponse(status_code=403, content={"error": "forbidden_origin"})
 
-    status, payload = handle_mcp_message(await request.body())
+    # 工具最长 30 秒的同步执行放到线程池，不卡住事件循环（2026-10-11）
+    from starlette.concurrency import run_in_threadpool
+    status, payload = await run_in_threadpool(handle_mcp_message, await request.body())
     if payload is None:  # 通知类消息：202 Accepted 无响应体
         return Response(status_code=status)
     return JSONResponse(status_code=status, content=payload)
@@ -1191,8 +1213,10 @@ async def rag_query(req: QueryRequest):
     """
     import asyncio
     conversation_id, user_message_id, assistant_message_id, operation_id = _conversation_ids(req)
-    _record_conversation("user", req.query, "sent", conversation_id=conversation_id,
-                         message_id=user_message_id, operation_id=operation_id)
+    # 记忆写入是同步 SQLite 操作：放到线程里，不卡事件循环（2026-10-11）
+    await asyncio.to_thread(
+        _record_conversation, "user", req.query, "sent", conversation_id=conversation_id,
+        message_id=user_message_id, operation_id=operation_id)
     try:
         from query_service import execute_query
         call = lambda: execute_query(
@@ -1202,25 +1226,26 @@ async def rag_query(req: QueryRequest):
         # asyncio.to_thread copies ContextVars; run_in_executor does not.  The
         # request's traffic provenance must reach the retrieval/shadow hook.
         d = await asyncio.to_thread(call)
-        _record_conversation("assistant", d.get("answer", ""), "completed",
-                             conversation_id=conversation_id,
-                             message_id=assistant_message_id, operation_id=operation_id,
-                             source_refs=d.get("sources", []))
-        try:
-            from conversation_context import record_successful_turn
-            record_successful_turn(
-                conversation_id, d, turn_id=assistant_message_id,
-            )
-        except Exception:
-            _log.warning("conversation context write failed", exc_info=True)
-        try:
-            from memory_layers import distill_to_semantic, EpisodicMemory, SemanticMemory
-            distill_to_semantic(EpisodicMemory(), SemanticMemory())
-        except Exception:
-            _log.warning("conversation distillation failed", exc_info=True)
+        failed = d.get("status") == "timeout" or d.get("mode") in {
+            "planning_error", "query_busy", "query_timeout", "retrieval_error",
+        }
+        await asyncio.to_thread(
+            _record_conversation, "assistant", d.get("answer", ""), "failed" if failed else "completed",
+            conversation_id=conversation_id,
+            message_id=assistant_message_id, operation_id=operation_id,
+            source_refs=d.get("sources", []))
+        if not failed:
+            try:
+                from conversation_context import record_successful_turn
+                await asyncio.to_thread(
+                    record_successful_turn, conversation_id, d, turn_id=assistant_message_id)
+            except Exception:
+                _log.warning("conversation context write failed", exc_info=True)
+            # 蒸馏已在记录用户消息时（后台合并）触发；助手回复不参与蒸馏，不再第二次全量蒸馏
         return QueryResponse(
             query=req.query,
             answer=d.get("answer", ""),
+            status=d.get("status", "ok"),
             retrieval_count=d.get("retrieval_count", 0),
             timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             in_kb=d.get("in_kb", False),
@@ -1317,13 +1342,14 @@ async def wechat_query(req: WeChatQueryRequest, request: Request):
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail="OfferClaw query deadline exhausted")
     result = execution.to_dict()
-    try:
-        from conversation_context import record_successful_turn
-        await asyncio.to_thread(
-            record_successful_turn, req.conversation_id, result, turn_id=req.message_id,
-        )
-    except Exception:
-        _log.warning("wechat compact context write failed trace=%s", trace_id)
+    if execution.status == "ok":
+        try:
+            from conversation_context import record_successful_turn
+            await asyncio.to_thread(
+                record_successful_turn, req.conversation_id, result, turn_id=req.message_id,
+            )
+        except Exception:
+            _log.warning("wechat compact context write failed trace=%s", trace_id)
     return execution.wechat_dict()
 
 
@@ -1427,17 +1453,19 @@ async def flow_run(req: FlowRunRequest):
     所以"8 步"只能指界面，不能用来描述这张图。
 
     返回完整 CareerState，前端可分段渲染（卡片 / Stepper）。
-    任何写入意图都收在 ``requires_confirmation`` 中，**本接口不会写文件**。
+    任何对用户文件（applications.md / user_profile.md 等）的写入意图都收在
+    ``requires_confirmation`` 中，本接口不写这些文件；它会写记忆事件（career_flow_run）
+    并沉淀 SOP 候选，今日建议节点会更新执行追踪记录。
+
+    2026-10-11 起跑的是条件路由图（``run_career_flow_routed``）：此前这里调的是线性图，
+    docstring 里的"4 个 router 节点"并不成立。线性图只留给 LangGraph Studio。
     """
     import asyncio
     try:
-        from career_flow import run_career_flow
-        loop = asyncio.get_event_loop()
-        out = await loop.run_in_executor(
-            None,
-            lambda: run_career_flow(
-                req.jd_text, jd_title=req.jd_title, skip_llm=req.skip_llm,
-            ),
+        from career_flow import run_career_flow_routed
+        out = await asyncio.to_thread(
+            run_career_flow_routed,
+            req.jd_text, jd_title=req.jd_title, skip_llm=req.skip_llm,
         )
         return FlowRunResponse(
             match_report=out.get("match_report") or {},
@@ -2077,9 +2105,11 @@ async def start_agent_flow_api(req: AgentFlowStartRequest):
         raise HTTPException(status_code=400, detail=str(exc))
 
     def generate():
-        from career_multi_agent import start_agent_flow
+        from career_multi_agent import _token, start_agent_flow
 
-        yield _sse_event({"type": "meta", "task": req.task,
+        # thread_id 在 meta 事件里就下发：中途断线也能用它查状态 / 恢复 / 审批（2026-10-11）
+        thread_id = _token("agent")
+        yield _sse_event({"type": "meta", "task": req.task, "thread_id": thread_id,
                           "workflow_version": "v2", "max_llm_calls": 4,
                           "resume_scope": req.resume_scope if req.task == "resume" else ""})
         if req.task == "portfolio_plan":
@@ -2099,6 +2129,7 @@ async def start_agent_flow_api(req: AgentFlowStartRequest):
                 project_name=req.project_name,
                 stage_project_memory=req.stage_project_memory,
                 resume_source_text=req.resume_source_text,
+                thread_id=thread_id,
             )
             for metric in result.get("metrics") or []:
                 yield _sse_event({"type": "node", "status": "done", **metric})
@@ -2121,12 +2152,59 @@ async def start_agent_flow_api(req: AgentFlowStartRequest):
     )
 
 
+@app.get("/api/agent/flows")
+async def list_agent_flows_api(status: str = "", limit: int = 50):
+    """列出 checkpoint 里的 Agent 线程；``status=waiting_approval`` 找回待审批入口。"""
+    import asyncio
+    try:
+        from career_multi_agent import list_agent_flows
+
+        items = await asyncio.to_thread(list_agent_flows, status=status, limit=max(1, min(limit, 200)))
+        return {"items": items}
+    except Exception as exc:
+        _log.exception("agent flow list failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/agent/flows/{thread_id}/recover")
+async def recover_agent_flow_api(thread_id: str):
+    """崩溃恢复：从 checkpoint 的下一个节点继续；等待审批 / 已完成的线程原样返回。"""
+    import asyncio
+    try:
+        from career_multi_agent import recover_agent_flow
+
+        return await asyncio.to_thread(recover_agent_flow, thread_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        _log.exception("agent flow recover failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.delete("/api/agent/flows/{thread_id}")
+async def delete_agent_flow_api(thread_id: str):
+    """删除一个 Agent 线程的全部 checkpoint（State 里含画像 / 日志 / JD 原文等隐私内容）。"""
+    import asyncio
+    try:
+        from career_multi_agent import delete_agent_flow
+
+        if not await asyncio.to_thread(delete_agent_flow, thread_id):
+            raise HTTPException(status_code=404, detail="Agent 线程不存在")
+        return {"status": "ok", "thread_id": thread_id}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _log.exception("agent flow delete failed")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @app.get("/api/agent/flows/{thread_id}")
 async def get_agent_flow_api(thread_id: str):
+    import asyncio
     try:
         from career_multi_agent import get_agent_flow
 
-        return get_agent_flow(thread_id)
+        return await asyncio.to_thread(get_agent_flow, thread_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
@@ -2142,10 +2220,13 @@ async def resume_agent_flow_api(thread_id: str, req: AgentFlowResumeRequest):
         raise HTTPException(status_code=400, detail=(
             "decision 必须是 approve/request_changes/manual_edit/"
             "save_unreviewed_draft/reject"))
+    import asyncio
     try:
         from career_multi_agent import continue_agent_flow
 
-        return continue_agent_flow(
+        # 最多 4 次模型调用的同步 invoke 放到线程里，不卡事件循环（2026-10-11）
+        return await asyncio.to_thread(
+            continue_agent_flow,
             thread_id, decision=req.decision, edited_content_md=req.edited_content_md,
             change_request=req.change_request,
             remember_preference=req.remember_preference,
@@ -3241,6 +3322,17 @@ async def rag_stream(req: QueryRequest):
                     chunk = ev.get("text", "")
                     answer_parts.append(chunk)
                     yield _sse_event({"type": "delta", "text": chunk})
+                elif t == "error":
+                    message = str(ev.get("error") or "本次查询未完成。")
+                    _record_conversation("assistant", "".join(answer_parts) or message, "failed",
+                                         conversation_id=conversation_id,
+                                         message_id=assistant_message_id,
+                                         operation_id=operation_id, source_refs=[])
+                    persisted = True
+                    yield _sse_event({"type": "error", "error": message,
+                                      "code": ev.get("code") or "query_error",
+                                      "incomplete": bool(ev.get("incomplete", True))})
+                    return
                 elif t == "done":
                     _record_conversation("assistant", "".join(answer_parts), "completed",
                                          conversation_id=conversation_id,
@@ -3255,11 +3347,7 @@ async def rag_stream(req: QueryRequest):
                     except Exception:
                         _log.warning("stream conversation context write failed", exc_info=True)
                     persisted = True
-                    try:
-                        from memory_layers import distill_to_semantic, EpisodicMemory, SemanticMemory
-                        distill_to_semantic(EpisodicMemory(), SemanticMemory())
-                    except Exception:
-                        _log.warning("stream conversation distillation failed", exc_info=True)
+                    # 蒸馏已在记录用户消息时（后台合并）触发，不再第二次全量蒸馏
                     yield _sse_event({"type": "done", "conversation_id": conversation_id,
                                       "assistant_message_id": assistant_message_id})
             _log.info("stream done")
@@ -3386,15 +3474,19 @@ async def agent_run(req: AgentRequest):
     """ReAct Agent：一句自然语言 → tool 调用 → 结论（V4 §3）。
 
     mode='deterministic'（默认）：纯关键词路由，无 KEY 也能用，秒级返回。
-    mode='llm'：function calling 工具循环，无 KEY 自动降级到 deterministic。
+    mode='llm'：function calling 工具循环；只有没配 KEY 时退回 deterministic，
+    模型请求失败以 ``stop_reason="llm_error"`` 返回。同步循环放到线程里跑，
+    不阻塞事件循环。
     """
+    import asyncio
     try:
         from react_agent import run as agent_run_fn
-        out = agent_run_fn(req.message, mode=req.mode, max_steps=req.max_steps)
+        out = await asyncio.to_thread(
+            agent_run_fn, req.message, mode=req.mode, max_steps=req.max_steps)
         return AgentResponse(**out)
     except Exception as e:
         _log.exception("agent_run failed")
-        raise HTTPException(status_code=500, detail=f"agent 执行失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"agent 执行失败: {type(e).__name__}")
 
 
 # =====================================================
