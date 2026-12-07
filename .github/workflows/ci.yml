@@ -32,59 +32,13 @@ jobs:
         run: python -m pytest tests/ -q
       - name: 文档指标口径门禁（verify_docs v2 · 读 metrics.json 单一事实源，冲突值即拦截）
         run: python verify_docs.py --privacy-revision HEAD
-
-  # 持续交付：上面的门禁全过才构建镜像；镜像先冒烟，只有 main 分支的 push 才推到 GHCR。
-  # PR 也会跑构建 + 冒烟（Dockerfile 坏了在合并前就暴露），但不推送。
-  image:
-    name: 镜像构建、冒烟与交付
-    needs: test
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v6
-      - uses: docker/setup-buildx-action@v4
-      - name: 构建镜像（层缓存存进 GitHub Actions cache：requirements 没变就不重装依赖）
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          load: true
-          tags: offerclaw:ci
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: 容器冒烟（与本机验证是同一个脚本：健康检查、/health、/ready、非 root）
-        run: python3 scripts/deploy_image.py smoke --image offerclaw:ci
-      - name: 登录 GHCR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: 推送镜像（按 commit 打不可变标签，另加 latest）
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          TAG="sha-${GITHUB_SHA::12}"
-          docker tag offerclaw:ci "$IMAGE:$TAG"
-          docker tag offerclaw:ci "$IMAGE:latest"
-          docker push "$IMAGE:$TAG"
-          docker push "$IMAGE:latest"
-          {
-            echo "### 已交付镜像"
-            echo "\`$IMAGE:$TAG\`（commit ${GITHUB_SHA}）"
-            echo
-            echo "部署到目标机器：\`python3 scripts/deploy_image.py deploy --image $IMAGE:$TAG\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 启动冒烟（与部署用同一个脚本：起服务 → /health → /ready → 停；不加载模型）
+        run: python scripts/deploy_release.py smoke --app-dir . --timeout 180
 
 # 注：RAG 基准回归门禁 `python eval_rag_bench.py --fail-under 0.83` 依赖 chroma_db 与本地
 # bge 模型（均 gitignore，CI 环境没有），故不在 CI 跑；它已落地为 **`.githooks/pre-push`**
 # （改检索代码即自动跑，R@1 跌破阈值退出码 1 阻断 push）。新 clone 一次性激活：
 #   git config core.hooksPath .githooks
 # 见 docs/AGENT_OPTIMIZATION_LOG.md · B3。
-# 部署（CD 的最后一步）在目标机器上手动触发：scripts/deploy_image.py deploy，
-# 健康检查不过自动回滚到上一个镜像；说明见 docs/DEPLOYMENT.md。
+# 部署（CD 的最后一步）在目标机器上手动触发：scripts/deploy_release.py deploy --rev <commit>，
+# 在部署目录切到这个提交、重启服务，/health 不正常就切回上一个提交；说明见 docs/DEPLOYMENT.md §9。

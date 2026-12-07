@@ -1,8 +1,8 @@
-# OfferClaw 部署说明（容器化）
+# OfferClaw 部署说明
 
-一句话：镜像只装代码和依赖；向量库、模型、日志、凭证全在卷里；单进程 uvicorn，启动时预热模型，`/health` 探活。文件：`Dockerfile`、`.dockerignore`、`docker-compose.yml`。
+**主路径（不用容器，2026-12-08 起）**：CI 测试通过后对刚检出的代码做启动冒烟；目标机器上的部署目录是一个单独的 git clone，用 `scripts/deploy_release.py deploy --rev <commit>` 切到这个提交、重启 uvicorn，`/health` 不正常就切回上一个提交再起。见 §9。
 
-交付链路：CI 构建镜像并做容器冒烟，main 分支推到 GHCR（按提交号打标签）；目标机器用 `scripts/deploy_image.py deploy` 部署，健康检查不过自动回滚到上一个镜像。见 §9。
+**可选：容器部署**（§1–§8）。镜像只装代码和依赖；向量库、模型、日志、凭证全在卷里；单进程 uvicorn，启动时预热模型，`/health` 探活。文件：`Dockerfile`、`.dockerignore`、`docker-compose.yml`、`scripts/deploy_image.py`。这些文件保留可用，但 CI 不再构建镜像、不再推 GHCR。
 
 ## 1. 本地用 docker compose 启动
 
@@ -76,6 +76,19 @@
 
 ## 7. 验证记录
 
+### 2026-12-08：不用容器的部署与回滚演练（Windows 本机）
+
+环境：Windows 11，Python 3.13.7（开发机的解释器环境），`%TEMP%` 下的临时浅克隆作部署目录（没有 `chroma_db/`、`.env.local`、日志等任何真实数据），端口 18080；`OFFERCLAW_QUERY_SERVICE=0 RAG_RERANK=0 LLM_USAGE_LOG=0`（不预热模型、空知识库，与 CI 冒烟同口径）。`/health` 每 2 秒轮询一次，所以下表秒数的粒度是 2 秒。
+
+| 项 | 结果 |
+|---|---|
+| 启动冒烟 `deploy_release.py smoke`（干净检出，即 CI 的做法） | 1.6 s 到 `/health` 200、`degraded`；`/ready` 503、`["knowledge_base"]`；结束后服务已停 |
+| 首次部署 `deploy --rev a4f5191` | 2.2 s，`deployed`；脚本退出后服务仍在运行（`status` 显示 alive、`/health` 200） |
+| 升级部署 `deploy --rev origin/main`（含 `git fetch`） | 2.2 s，`deployed`；旧进程已停，新进程在 `a31d70e` 上 `/health` 200 |
+| 坏版本演练（`rag_api.py` 第一行抛异常的提交） | 新进程导入即退出 → 脚本打印服务日志末尾 → 切回 `a31d70e` 重启；整次 6.1 s，结果 `rolled_back`，退出码 1；回滚后 `/health` 200 |
+
+演练结束后服务进程已停，临时克隆已删除。三次部署各在 `logs/deploy/deploy_history.jsonl` 留了一行记录（时间、目标与上一版本、结果、耗时）。
+
 ### 2026-12-07：WSL2 上真实构建、冒烟、部署与回滚
 
 环境：WSL2 Ubuntu 24.04，Docker Engine 29.1.3（containerd 镜像存储），buildx 0.30.1，Compose 2.40.3。docker.sock 需要 root，命令均经 `sudo` 执行。
@@ -94,7 +107,7 @@
 - `docker image inspect` 的 `.Size` 口径随存储而变：containerd 镜像存储下是压缩内容大小（冒烟报告里的 `image_size_mb: 715`），经典 overlay2 存储下是解压后大小。GitHub 托管 runner 上的数字可能和本机不同，比较时先看存储类型。
 - 容器内 SQLite 是 3.40.1（Debian bookworm），低于记忆层启用 WAL 的门槛 3.51.3（`memory_store.py` 第 91–95 行），所以 `memory.sqlite3` 用 DELETE 日志模式；LangGraph 的 SqliteSaver 在 `setup()` 里自己设 WAL，`career_threads.sqlite3` 仍是 WAL。
 - 演练用临时 compose 项目（`-p offerclaw-test` + 覆盖文件，`volumes: !override`），数据目录与索引副本都在 WSL 的 `/tmp` 下；启动前用 `docker compose config` 渲染并检查，确认没有挂载仓库里的真实数据目录。结束后临时容器、镜像、目录均已删除。
-- CI 的 image 任务与 GHCR 推送**尚未在 GitHub 上运行过**（相关改动未 push）；本机验证用的是 CI 里同一个冒烟脚本。
+- 当时 CI 的 image 任务（构建镜像、容器冒烟、推 GHCR）在 GitHub 上跑通过；2026-12-08 起 CI 改为启动冒烟（§9），不再构建镜像。
 
 ### 2026-10-19：宿主机直跑（非容器）
 
@@ -116,25 +129,27 @@
 
 本次实测覆盖 API 启动、Chroma 持久化、重启和就绪判定，关闭了模型预热。aarch64／鲲鹏真机、完整 Compose 镜像和模型推理属于待验证范围。本机 Windows Anaconda 环境在写入合成向量时出现 Chroma 原生进程异常，复验使用 Linux 容器。
 
-## 9. CI/CD：从提交到部署
+## 9. CI/CD：从提交到部署（不用容器）
 
 | 阶段 | 在哪跑 | 做什么 | 文件 |
 |---|---|---|---|
 | 提交前 | 本机 pre-push（`git config core.hooksPath .githooks` 激活） | 隐私扫描 + gitleaks 假密钥自检 → ruff → 清空 API key 的 pytest 冒烟 → 改了检索代码且本机有索引时跑 R@1 ≥ 0.83 回归 | `.githooks/pre-push` |
-| CI · test | GitHub Actions | gitleaks 历史扫描 → ruff → `tests/` 全量 → `verify_docs.py` | `.github/workflows/ci.yml` |
-| CI · image | GitHub Actions，test 通过后 | 构建镜像（层缓存存 GitHub Actions cache）→ 容器冒烟 → 仅 main 分支的 push：推 `ghcr.io/<owner>/offerclaw:sha-<提交号前 12 位>` 与 `:latest` | 同上；`scripts/deploy_image.py smoke` |
-| 部署 | 目标机器，人工触发 | 记下在跑的镜像 → 拉新镜像 → compose 用新镜像重建 → 等 healthy → 不健康就用上一个镜像重建 | `scripts/deploy_image.py deploy` |
+| CI | GitHub Actions，每次 push / PR | gitleaks 历史扫描 → ruff → `tests/` 全量 → `verify_docs.py` → 启动冒烟（对刚检出的代码起一次服务，查 `/health`、`/ready`，再停掉） | `.github/workflows/ci.yml`；`scripts/deploy_release.py smoke` |
+| 部署 | 目标机器，人工触发 | 前置检查（部署目录无未提交改动、拉取成功、提交存在）→ 记下上一个版本 → 停旧服务 → 切到目标提交 → requirements.txt 有变化就装依赖 → 起新服务 → 等 `/health` 正常 → 不正常就切回上一个提交再起 | `scripts/deploy_release.py deploy` |
 
 ```bash
-python3 scripts/deploy_image.py deploy --image ghcr.io/<owner>/offerclaw:sha-<commit> \
-    --record logs/deploy_history.jsonl
+# 一次性准备：部署目录是单独的 clone，不要用开发目录；.env.local、chroma_db/ 等数据放进去（都被 gitignore，切提交不会动它们）
+git clone <repo> /srv/offerclaw
+# 每次上线：CI 通过的提交
+python scripts/deploy_release.py deploy --app-dir /srv/offerclaw --rev <commit> --port 8000
+python scripts/deploy_release.py status --app-dir /srv/offerclaw
 ```
 
-退出码：0 成功；1 部署失败已回滚（首次部署失败、没有可回滚的版本也是 1）；2 回滚也失败；3 拉镜像失败、线上未动；4 冒烟失败。`--record` 每次追加一行 JSON（时间、目标镜像、上一版本、结果、耗时）。
+退出码：0 成功；1 部署失败已回滚（同一提交重部署失败、没有可回滚的版本也是 1）；2 回滚也失败；3 前置检查失败、线上未动；4 冒烟失败。
 
-- 这是**持续交付**：每个 main 提交都产出一个冒烟过、按提交号打标签的镜像，上线由人触发。没有做持续部署（测试通过即自动上线），因为没有常驻服务器、灰度和监控。
-- 回滚靠不可变标签：`sha-<commit>` 永远指向同一份镜像，回滚就是用上一个标签重建容器。`latest` 只为手动拉取方便，部署脚本按容器实际运行的镜像名判断上一版本。
-- 回滚只换镜像，数据卷原样保留。新版本若推进了 SQLite 表结构（`memory_store.SCHEMA_VERSION`），回滚前要确认旧代码能读新表，或先备份数据卷。
-- 健康判定看 Docker 健康检查：`healthy` 才算成功；`unhealthy`、容器退出、崩溃重启（`restart: unless-stopped` 会把崩溃的容器拉起来，看重启次数即可早判）、超时都算失败。
-- 本机 WSL：docker.sock 需要 root，整条命令用 `sudo python3 ...`；sudo 会清掉环境变量，需要的变量用 `sudo env OFFERCLAW_HOST_PORT=18000 python3 ...` 传。
-- 数据卷放 Linux 文件系统（命名卷或 `~/` 下），不放 `/mnt/c`：SQLite 官方不建议把库放在网络或远程文件系统上（文件锁可能不可靠），WSL2 的 `/mnt/c` 是经 9P 协议挂进来的 Windows 盘，读写也慢。
+- 这是**持续交付**：每个提交都经过测试和启动冒烟，上线是一条命令、由人触发。没有做持续部署（测试通过即自动上线），因为没有常驻服务器、灰度和监控。
+- 版本就是提交号：提交号对应的代码不会变，回滚就是切回上一个提交再起服务。上一个版本取自 `logs/deploy/state.json` 里最后一次部署的提交（没有记录时取部署目录当前的 HEAD）。
+- 服务进程由脚本自己起停：进程号记在 `state.json`，服务输出追加到 `logs/deploy/service.log`，每次部署结果追加一行到 `logs/deploy/deploy_history.jsonl`。`logs/` 被 gitignore，切提交不会碰它。
+- 健康判定：`/health` 返回 200 且 `status` 是 `healthy` / `degraded` 才算成功；进程退出立即判失败（不等超时），超时也判失败。
+- 回滚只换代码，数据原样保留。新版本若推进了 SQLite 表结构（`memory_store.SCHEMA_VERSION`），回滚前要确认旧代码能读新表，或先备份数据目录。依赖变化时回滚会按旧的 requirements.txt 重装，但 pip 不会主动降级没钉版本的包。
+- 单进程、原地重启，切换期间有几秒不可用；要零停机得起两份服务再切流量，当前没做。
