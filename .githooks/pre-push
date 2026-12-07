@@ -98,6 +98,16 @@ git log --no-ext-diff --full-history -p "${PUSH_REVISIONS[@]}" | \
   "$GITLEAKS" stdin --no-banner --redact
 
 echo "[pre-push] 2/4 ruff/pytest 冒烟 ..."
+# 静态检查（2026-12-07 补齐：此前这一步的标题写着 ruff，实际只跑了 pytest）。
+# 只查 Git 跟踪的 .py：与 CI 的 checkout 同口径，本地没 add 的草稿文件不挡推送。
+# 规则见 ruff.toml（语法错误、未定义名字等"必然是错"的规则）。缺 ruff 时与
+# Gitleaks 一样按"门禁失灵"处理：阻止推送，而不是静默跳过。
+if ! "${PY[@]}" -m ruff --version >/dev/null 2>&1; then
+  echo "[pre-push] 阻止推送：未安装 ruff。安装：${PY[*]} -m pip install ruff==0.17.6" >&2
+  exit 1
+fi
+git ls-files -z -- '*.py' | xargs -0 "${PY[@]}" -m ruff check --quiet
+
 OPENAI_API_KEY= ZHIPU_API_KEY= DASHSCOPE_API_KEY= BAILIAN_API_KEY= \
   RAG_RERANK=0 "${PY[@]}" -m pytest tests/ -q --tb=short
 

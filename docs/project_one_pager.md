@@ -34,7 +34,7 @@
 - **match_job.py** — 规则 + LLM 双通路岗位匹配（硬否决在规则层，软评估在 LLM 层）
 - **rag_gate.py** — 生产 RAG 显式管线：Dense/BM25/RRF → rerank → answerability → 三票共识门
 - **rag_graph.py** — LangGraph RAG 实验/演示工作流；生产 `/api/query` 不由它统一编排
-- **rag_api.py** — 94 个路由装饰器 / 88 个唯一项目路径（含多源只读问答 / Agent / trace / JD 版本关系）+ JSON 日志 + request_id 中间件
+- **rag_api.py** — 95 个路由装饰器 / 89 个唯一项目路径（含多源只读问答 / Agent / trace / JD 版本关系）+ JSON 日志 + request_id 中间件
 - **mcp_server.py** — MCP Server（Streamable HTTP 传输，手写 JSON-RPC 协议层，工具与 ReAct 共用 REGISTRY）
 - **tools.py** — 6 个 Agent 工具：profile / rules / log / plan / match / summary
 - **eval_rag_bench.py** — Recall@1/3/5 + MRR + 拒答门槛 + 难题分桶（100 题同分布 + 52 题口语化回归）

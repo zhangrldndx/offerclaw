@@ -1,0 +1,22 @@
+# OfferClaw · 静态检查配置（CI 与 .githooks/pre-push 共用）
+#
+# 阻断门禁只开"必然是错"的高价值规则，误报接近 0：
+#   E9   语法错误 / 文件读不出来
+#   F63  无效比较（如 `x is "str"`、`x == x` 写反）
+#   F7   语句级语法错误（循环外的 break/continue、函数外的 return 等）
+#   F82  未定义名字（拼错变量名、漏 import——运行到那一行才会炸的 NameError）
+#
+# 更宽的规则（未使用导入 F401、bugbear B 系列）先不阻断，只观察：
+#   ruff check --select F,B --statistics --exit-zero
+# 2026-12-07 首次试跑 420 个跟踪文件：宽规则 427 条；抽查生产代码里 3 处
+# "闭包没绑定循环变量"（B023）都是同一轮循环内立即调用，属误报——所以宽规则
+# 要逐条确认后再升级成门禁，而不是一次全开。
+#
+# 本地运行（与 pre-push、CI 同口径，只查 Git 跟踪的文件；未跟踪的草稿 .py 不算）：
+#   git ls-files -z -- '*.py' | xargs -0 python -m ruff check
+# `python -m ruff check .` 也行，但会连带检查本机未跟踪的草稿文件。
+
+target-version = "py310"
+
+[lint]
+select = ["E9", "F63", "F7", "F82"]

@@ -16,7 +16,7 @@ OfferClaw · FastAPI 服务层
 """
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse, FileResponse, RedirectResponse, Response
+from fastapi.responses import StreamingResponse, FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Any, Literal, Optional
 from contextlib import asynccontextmanager
@@ -999,6 +999,29 @@ async def api_usage_stats():
         "career_loop": loop_stats(),
         "disclosure": "single-user personal tool; counters include dev traffic",
     }
+
+
+@app.get("/ready", responses={503: {"description": "Service is not ready"}})
+def readiness():
+    """Check local prerequisites for serving traffic without querying external models."""
+    from career_multi_agent import agent_runtime_health
+    from rag_tools import get_collection_name
+
+    unready = []
+    if _kb_sqlite_stats(get_collection_name())[0] == 0:
+        unready.append("knowledge_base")
+    if agent_runtime_health()["status"] != "ready":
+        unready.append("agent_checkpoint")
+    if os.environ.get("OFFERCLAW_QUERY_SERVICE") == "1":
+        from query_service import query_runtime_status
+
+        if query_runtime_status()["status"] != "ready":
+            unready.append("query_runtime")
+    return JSONResponse(
+        status_code=503 if unready else 200,
+        content={"status": "not_ready" if unready else "ready", "unready": unready},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/health")

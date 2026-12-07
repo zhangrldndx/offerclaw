@@ -1,0 +1,91 @@
+# OfferClaw · 构建上下文排除清单
+# 原则：镜像只装代码 + 静态资源 + 公开夹具；所有运行态、私密数据、模型与大文件走卷或留在本机。
+
+# ---- 版本控制 / IDE / Agent CLI ----
+.git
+.gitattributes
+.githooks
+.github
+.vscode
+.idea
+.claude
+.playwright-cli
+.pytest_cache
+.ruff_cache
+.resume-layout
+.langgraph_api
+.DS_Store
+
+# ---- Python 环境与缓存 ----
+.venv
+venv
+env
+__pycache__
+*.pyc
+*.pyo
+*.egg-info
+
+# ---- 凭证：绝不进镜像（运行时以只读挂载 .env.local）----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets
+*.dpapi
+
+# ---- 运行态数据：全部走卷 ----
+chroma_db
+chroma_db_test
+logs
+.offerclaw
+memory
+memory.json
+plans
+summaries
+resume_drafts
+daily_attachments
+application_jds
+data/archive
+output
+tmp
+*.lock
+
+# ---- 私有知识库与个人求职数据（本地保留，不上传）----
+knowledge_base
+gap_store.json
+user_profile.md
+daily_log.md
+applications.md
+growth_journal.md
+interview_story_bank.md
+jd_candidates.md
+profiles/private_*.json
+profiles/*_local.json
+resume_templates/*
+!resume_templates/README.md
+target_rules.local.md
+
+# ---- 评测原始产物、历史笔记、导出 ----
+docs/rag_eval
+docs/archive
+docs/screenshots
+docs/*.docx
+_gpt_exports
+_local_notes
+notes.txt
+*.local.md
+
+# ---- 本地实验脚本 / 图片等非运行必需的大文件 ----
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.docx
+softmax_sigmoid_plot.py
+
+# ---- 容器自身文件 ----
+Dockerfile
+docker-compose.yml
+.dockerignore

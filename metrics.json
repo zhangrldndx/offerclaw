@@ -1,7 +1,7 @@
 {
   "_README": "OfferClaw 指标单一事实源(single source of truth)。改任何对外指标：只改这里的 current，然后跑 `python verify_docs.py` 巡检各文档是否还残留旧值。verify_docs 读本文件做门禁（并交叉核对 rag_api 路由数 + 激活 collection chunks 数）。历史/旧值写进文档时必须用 <!--HIST--> ... <!--/HIST--> 围栏包裹，否则会被判为漂移。",
   "current": {
-    "routes": "94",
+    "routes": "95",
     "pytest": 1764,
     "chunks": "3327",
     "R@1": 89,
@@ -87,7 +87,8 @@
       "53",
       "62",
       "71",
-      "72"
+      "72",
+      "94"
     ],
     "pytest": [
       "17",

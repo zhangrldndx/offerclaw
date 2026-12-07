@@ -1,0 +1,74 @@
+# OfferClaw · 本地容器编排（单服务）
+#
+#   docker compose up -d --build        # 构建并启动
+#   docker compose ps                   # health 列从 starting → healthy 即就绪
+#   curl -s http://127.0.0.1:8000/health
+#   docker compose logs -f offerclaw
+#
+# 变量可在 shell 或同目录 .env（compose 自己读的文件，不是 .env.local）里覆盖，例如：
+#   RAG_RERANK=0 docker compose up -d   # 不加载 1 GB 精排模型，预热只剩嵌入（~30 s）
+#
+# 优先级：compose 的 environment > 容器内挂载的 .env.local（rag_api 用 setdefault 读取，
+# 已存在的环境变量不会被 .env.local 覆盖）。这正是把 .env.local 里指向本机绝对路径的
+# EMBEDDING_MODEL / RAG_RERANK_MODEL 改成容器内可用值的办法。
+
+services:
+  offerclaw:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # 上线哪个版本由 OFFERCLAW_IMAGE 决定（scripts/deploy_image.py 会设置它，
+    # 如 ghcr.io/<owner>/offerclaw:sha-<commit>）；不设时用本地构建的 offerclaw:local
+    image: ${OFFERCLAW_IMAGE:-offerclaw:local}
+    container_name: offerclaw
+    init: true                      # 回收 rag_ingest 子进程（增量入库走 subprocess）
+    restart: unless-stopped
+    # 项目无鉴权（"隐私即架构"），默认只绑回环；要给局域网用改成 "8000:8000" 自担边界
+    ports:
+      - "127.0.0.1:${OFFERCLAW_HOST_PORT:-8000}:8000"   # 宿主机端口可改，避开本机直跑的 8000
+    environment:
+      OFFERCLAW_QUERY_SERVICE: "1"                       # lifespan 里预热嵌入/精排
+      RAG_RERANK: ${RAG_RERANK:-1}                       # 0 = 跳过精排模型
+      EMBEDDING_PROVIDER: local                          # 预热要求本地嵌入
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-base-zh-v1.5}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-768}
+      RAG_COLLECTION_NAME: ${RAG_COLLECTION_NAME:-offerclaw_local_bge_base_zh_768}
+      RAG_RERANK_MODEL: ${RAG_RERANK_MODEL:-BAAI/bge-reranker-base}
+      OFFERCLAW_QUERY_WORKERS: ${OFFERCLAW_QUERY_WORKERS:-4}      # 查询线程池大小
+      OFFERCLAW_QUERY_QUEUE: ${OFFERCLAW_QUERY_QUEUE:-8}          # 超出 workers 后的排队上限
+      OFFERCLAW_QUERY_TIMEOUT_SECONDS: ${OFFERCLAW_QUERY_TIMEOUT_SECONDS:-180}
+      OFFERCLAW_TORCH_DEVICE: cpu
+      # HF_ENDPOINT: https://hf-mirror.com             # ModelScope 不通时的 HF 镜像
+    volumes:
+      # 凭证：只读挂载，不进镜像
+      - ./.env.local:/app/.env.local:ro
+      # 向量库（Chroma = SQLite + HNSW 段文件），单写者
+      - ./chroma_db:/app/chroma_db
+      # 日志 + 记忆层 SQLite（logs/memory/memory.sqlite3）+ LLM 用量台账
+      - ./logs:/app/logs
+      # Agent 线程 SQLite（career_threads.sqlite3）、checkpoints、判据/路由缓存
+      - ./.offerclaw:/app/.offerclaw
+      # 私有知识库原文：入库与 /api/kb 预览都读这里，上传会写 _pending/
+      - ./knowledge_base:/app/knowledge_base
+      # 模型缓存：ModelScope + HuggingFace 都落在 /models（见 Dockerfile 的 MODELSCOPE_CACHE/HF_HOME）
+      - offerclaw-models:/models
+      # 已有本地快照时可免下载：挂进来并把 EMBEDDING_MODEL/RAG_RERANK_MODEL 指到容器内路径，例如
+      #   - ${HOME}/.offerclaw-runtime/models:/models/local:ro
+      #   EMBEDDING_MODEL=/models/local/bge-base-zh-v1.5  RAG_RERANK_MODEL=/models/local/bge-reranker-base
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4); sys.exit(0 if r.status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # 覆盖模型预热：嵌入约 30 s，加精排（CPU）通常 1–2 min；冷启动还要下载模型时更久
+      start_period: 180s
+    # lifespan 关停会等 shadow 任务最多 30 s（rag_api._lifespan），宽限期要比它长
+    stop_grace_period: 40s
+    # 参考资源线（bge-base + bge-reranker-base CPU 推理常驻 2–3 GB）；按机器放开
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 6g
+
+volumes:
+  offerclaw-models:

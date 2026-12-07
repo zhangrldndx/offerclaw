@@ -26,7 +26,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/tests-1764%20passed-success?style=flat&logo=pytest&logoColor=white" alt="Tests">
   <img src="https://img.shields.io/badge/RAG_in--dist_R%401-89%25-brightgreen?style=flat" alt="RAG in-distribution R@1">
-  <img src="https://img.shields.io/badge/routes-91-blue?style=flat" alt="Routes">
+  <img src="https://img.shields.io/badge/routes-95-blue?style=flat" alt="Routes">
   <img src="https://img.shields.io/badge/version-V4-purple?style=flat" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat" alt="License">
   <img src="https://img.shields.io/badge/status-portfolio--ready-orange?style=flat" alt="Status">
@@ -44,7 +44,7 @@
 <table align="center">
 <tr>
   <td align="center"><strong>1,764</strong><br><sub>测试通过</sub></td>
-  <td align="center"><strong>91</strong><br><sub>FastAPI 路由</sub></td>
+  <td align="center"><strong>95</strong><br><sub>FastAPI 路由</sub></td>
   <td align="center"><strong>89%</strong><br><sub>RAG R@1</sub></td>
   <td align="center"><strong>3327</strong><br><sub>RAG chunks</sub></td>
   <td align="center"><strong>14</strong><br><sub>LangGraph 节点（4 实验 RAG + 10 CareerFlow）</sub></td>
@@ -219,7 +219,7 @@ python -m uvicorn rag_api:app --host 127.0.0.1 --port 8000
 # 4. 浏览器打开任一控制台
 #    /ui            — 8 卡片求职工作台（顶部 RAG 问答条 + 今日建议横条 + CareerFlow 流程条）
 #    /ui/console    — V3 CareerFlow 8 步 Stepper（一页跑完整流程）
-#    /docs          — Swagger（91 路由）
+#    /docs          — Swagger（95 路由）
 ```
 
 ### 本机 Chrome 兜底
@@ -346,7 +346,7 @@ curl localhost:8000/api/trace/{trace_id}
 |---|---|
 | **Agent 核心** | Python 3.10+ · OpenAI 兼容 Chat API（百炼 / 代理 / 智谱 fallback）· 仅 `requests`，无 LangChain / LlamaIndex |
 | **RAG** | 本地 bge-base-zh 向量 + BM25 + RRF + bge-reranker + answerability 判据重排 · HyDE 双通道 · ChromaDB 本地持久化 |
-| **API** | FastAPI + Uvicorn · **94 个路由装饰器**（88 个唯一项目路径）· Server-Sent Events 流式 · Swagger UI |
+| **API** | FastAPI + Uvicorn · **95 个路由装饰器**（89 个唯一项目路径）· Server-Sent Events 流式 · Swagger UI |
 | **Orchestration** | CareerFlow 使用 LangGraph 10 业务节点 StateGraph；生产 `/api/query` 使用 `rag_api.py` + `rag_gate.py` 显式管线，RAG 4 节点图仅作实验/演示 |
 | **Tool Layer (V4)** | `tools_registry.py` 6 个 OpenAI 兼容 Tool · `react_agent.py` deterministic + LLM 双模式 · `mcp_server.py` 手写 MCP Streamable HTTP 服务端 |
 | **Observability (V4)** | JSONL trace + `read_trace` / `list_traces` / `trace_career_flow` + 3 个新 API |
@@ -521,7 +521,7 @@ offerclaw/
 
 ## API Reference
 
-> 当前代码含 94 个路由装饰器、88 个唯一项目路径（同一路径的不同 HTTP 方法分别注册）；完整运行时 Swagger 在 `/docs`。
+> 当前代码含 95 个路由装饰器、89 个唯一项目路径（同一路径的不同 HTTP 方法分别注册）；完整运行时 Swagger 在 `/docs`。
 
 <details>
 <summary><strong>展开查看完整路由清单</strong></summary>
