@@ -5,6 +5,7 @@ baseline（改造前）：ProceduralMemory 类已建好却**零写零读**（架
 改造后：CareerFlow 经验 → career_flow_run 事件 → 确定性沉淀方向级 SOP → 规划时按方向查询注入。
 量化：SOP 命中数 0 → N（同一方向累计 ≥min_support 次「适合」后沉淀出可复用 SOP）。
 """
+import datetime as dt
 import os
 import sys
 
@@ -55,8 +56,12 @@ def test_get_active_sops_context_filter(tmp_path):
     for _ in range(2):
         record_career_flow_run(epi, jd_title="x", status="适合", direction="主方向")
     distill_procedural_sops(epi, proc, min_support=2)
-    # 匹配结论只产生候选；必须有独立执行结果才能激活。
-    for index, day in enumerate(("2026-06-01", "2026-06-02", "2026-06-02")):
+    # 匹配结论只产生候选；必须有独立执行结果才能激活（3 次成功、跨 2 个业务日）。
+    # 日期取相对今天：召回时证据超过 SOP_ARCHIVE_DAYS（默认 180 天）的 SOP 会被归档，
+    # 写死日期会让本用例随日历过期（原写死 2026-06 的版本在 2026-11-29 后开始失败）。
+    today = dt.date.today()
+    recent = [(today - dt.timedelta(days=n)).isoformat() for n in (2, 1, 1)]
+    for index, day in enumerate(recent):
         evidence = epi.append({"kind": "sop_execution", "result": "success", "business_date": day})
         record_sop_outcome(proc, "apply_direction:主方向", evidence["event_id"], "success", day)
     assert get_active_sops(proc, context="当前方向：主方向，AI 应用")      # 命中
